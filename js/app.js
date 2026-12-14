@@ -1,0 +1,1143 @@
+/* Web4All — Messagerie (DeafSync)
+   Application statique : import CSV -> brouillons -> envoi via lien officiel WhatsApp (wa.me).
+   Les données restent dans le navigateur (localStorage). */
+(() => {
+  'use strict';
+
+  /* ---------- Données ---------- */
+  const KEY = 'web4all.v1';
+  const DEFAULT_SETTINGS = { interval: 30, autoConfirm: true, defaultCountry: '229', pinHash: null };
+  const STATUS = {
+    en_attente: 'En attente',
+    ouvert: 'Ouvert dans WhatsApp',
+    envoye: 'Envoyé',
+    echec: 'Échec',
+    ignore: 'Ignoré'
+  };
+  const HIST_TYPES = {
+    import: 'Import', envoi: 'Envoi', groupe: 'Envoi groupé', modif: 'Modification',
+    echec: 'Échec', suppression: 'Suppression', systeme: 'Système'
+  };
+  const WIN_NAME = 'web4all_wa';
+
+  let S = load();
+
+  function emptyState() {
+    return { campaigns: [], drafts: [], history: [], settings: { ...DEFAULT_SETTINGS } };
+  }
+  function load() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(KEY));
+      if (raw && Array.isArray(raw.drafts)) {
+        return {
+          campaigns: raw.campaigns || [], drafts: raw.drafts, history: raw.history || [],
+          settings: { ...DEFAULT_SETTINGS, ...(raw.settings || {}) }
+        };
+      }
+    } catch (e) { /* données illisibles : on repart à zéro */ }
+    return emptyState();
+  }
+  function save() {
+    try { localStorage.setItem(KEY, JSON.stringify(S)); }
+    catch (e) { toast('Stockage du navigateur plein : exportez une sauvegarde puis supprimez d\'anciennes campagnes.', 'error'); }
+  }
+  function log(type, text) {
+    S.history.unshift({ id: uid(), at: Date.now(), type, text });
+    if (S.history.length > 2000) S.history.length = 2000;
+  }
+
+  /* ---------- Outils ---------- */
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const plural = (n, one, many) => n + ' ' + (n > 1 ? many : one);
+  const fmtNum = (n) => new Intl.NumberFormat('fr-FR').format(n);
+  const fmtDate = (t) => t ? new Date(t).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+  const fmtDateTime = (t) => t ? new Date(t).toLocaleString('fr-FR', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+  const fmtDuration = (s) => {
+    if (s < 60) return s + ' s';
+    const m = Math.floor(s / 60), r = s % 60;
+    if (m < 60) return m + ' min' + (r ? ' ' + r + ' s' : '');
+    return Math.floor(m / 60) + ' h ' + (m % 60) + ' min';
+  };
+  const normKey = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z]/g, '');
+  const getDraft = (id) => S.drafts.find((d) => d.id === id);
+  const getCampaign = (id) => S.campaigns.find((c) => c.id === id);
+
+  function download(name, content, type) {
+    const blob = new Blob([content], { type });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+  }
+
+  /* ---------- Numéros de téléphone ---------- */
+  const CODES = ['229', '225', '221', '228', '226', '227', '223', '224', '237', '241', '242', '243', '235', '236', '240', '250', '257', '261', '216', '212', '213', '33', '32', '41', '1'];
+
+  function normPhone(raw, cc) {
+    let s = String(raw || '').trim().replace(/[^\d+]/g, '');
+    if (s.startsWith('00')) s = '+' + s.slice(2);
+    let digits;
+    if (s.startsWith('+')) {
+      digits = s.slice(1).replace(/\+/g, '');
+    } else {
+      s = s.replace(/\+/g, '');
+      if (cc && s.startsWith(cc) && s.length >= cc.length + 8) digits = s;
+      else if (s.length >= 8 && s.length <= 10) digits = (cc || '') + s;
+      else digits = s;
+    }
+    const valid = /^\d{10,15}$/.test(digits);
+    return { digits, valid };
+  }
+
+  function fmtPhone(digits) {
+    if (!digits) return '';
+    const code = CODES.find((c) => digits.startsWith(c) && digits.length - c.length >= 7) || '';
+    const rest = digits.slice(code.length);
+    const pairs = rest.length % 2 === 0 ? rest.match(/.{1,2}/g) : [rest.slice(0, 1)].concat(rest.slice(1).match(/.{1,2}/g) || []);
+    return '+' + (code ? code + ' ' : '') + pairs.join(' ');
+  }
+
+  // Numéro affiché : formaté s'il est valide, sinon tel qu'il a été saisi.
+  const showPhone = (d) => normPhone(d.phone, '').valid ? fmtPhone(d.phone) : (d.phoneRaw || d.phone || '');
+
+  const waUrl = (digits, text) => 'https://wa.me/' + digits + '?text=' + encodeURIComponent(text || '');
+
+  /* ---------- CSV ---------- */
+  function parseCSV(text) {
+    text = String(text || '').replace(/^﻿/, '');
+    const firstLine = text.split(/\r?\n/).find((l) => l.trim() !== '') || '';
+    let delim = ',', best = 0;
+    for (const c of [';', ',', '\t', '|']) {
+      const n = firstLine.split(c).length - 1;
+      if (n > best) { best = n; delim = c; }
+    }
+    const rows = [];
+    let row = [], f = '', q = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (q) {
+        if (ch === '"') {
+          if (text[i + 1] === '"') { f += '"'; i++; } else q = false;
+        } else f += ch;
+      } else if (ch === '"') q = true;
+      else if (ch === delim) { row.push(f); f = ''; }
+      else if (ch === '\n' || ch === '\r') {
+        if (ch === '\r' && text[i + 1] === '\n') i++;
+        row.push(f); rows.push(row); row = []; f = '';
+      } else f += ch;
+    }
+    if (f !== '' || row.length) { row.push(f); rows.push(row); }
+    return rows.filter((r) => r.some((c) => String(c).trim() !== ''));
+  }
+
+  const HEAD_PHONE = ['numero', 'numeros', 'phonenumber', 'telephones', 'num', 'telephone', 'tel', 'phone', 'whatsapp', 'mobile', 'contact', 'numerowhatsapp', 'numerodetelephone'];
+  const HEAD_MSG = ['message', 'messages', 'texte', 'text', 'msg', 'contenu'];
+  const HEAD_NAME = ['nom', 'name', 'entreprise', 'client', 'prenom', 'nomcomplet', 'societe', 'commerce', 'boutique'];
+
+  function analyzeCSV(text, fileName) {
+    const rows = parseCSV(text);
+    const res = { fileName, rows: 0, ready: [], invalid: [], dups: 0, headerFound: false, error: null };
+    if (!rows.length) { res.error = 'Le fichier est vide.'; return res; }
+    const head = rows[0].map(normKey);
+    let iPhone = head.findIndex((h) => HEAD_PHONE.includes(h));
+    let iMsg = head.findIndex((h) => HEAD_MSG.includes(h));
+    let iName = head.findIndex((h, k) => k !== iPhone && HEAD_NAME.includes(h));
+    let data = rows;
+    if (iPhone >= 0 || iMsg >= 0) {
+      res.headerFound = true;
+      data = rows.slice(1);
+      if (iPhone < 0) iPhone = iMsg === 0 ? 1 : 0;
+      if (iMsg < 0) iMsg = [0, 1, 2].find((k) => k !== iPhone && k !== iName);
+    } else {
+      iPhone = 0; iMsg = 1; iName = -1;
+    }
+    const seen = new Set();
+    const cc = S.settings.defaultCountry;
+    data.forEach((r, k) => {
+      const phoneRaw = String(r[iPhone] || '').trim();
+      const name = iName >= 0 ? String(r[iName] || '').trim() : '';
+      let message = String(r[iMsg] || '').trim();
+      message = message.replace(/\{\s*nom\s*\}/gi, name);
+      if (!phoneRaw && !message) return;
+      res.rows++;
+      const p = normPhone(phoneRaw, cc);
+      const item = { line: k + (res.headerFound ? 2 : 1), phoneRaw, phone: p.digits, name, message, error: null };
+      if (!p.valid) item.error = 'Numéro invalide';
+      else if (!message) item.error = 'Message vide';
+      if (!item.error && seen.has(p.digits)) { res.dups++; return; }
+      if (!item.error) seen.add(p.digits);
+      (item.error ? res.invalid : res.ready).push(item);
+    });
+    if (!res.rows) res.error = 'Aucune ligne exploitable dans ce fichier.';
+    return res;
+  }
+
+  const SAMPLE_CSV = '﻿Numéro;Nom;Message\n' +
+    '+229 01 00 00 00 01;Boutique Awa;"Bonjour {nom}, c\'est l\'équipe DeafSync. Comme convenu au téléphone, voici les détails de Web4All : un site web et 2 vidéos offerts pour votre activité. Je vous envoie un exemple ?"\n' +
+    '+229 01 00 00 00 02;Restaurant Chez Koffi;"Bonjour {nom}, merci pour notre échange. Avec Web4All, vos clients pourront voir votre menu et commander sur WhatsApp depuis votre site. Voulez-vous voir un exemple ?"\n' +
+    '+229 01 00 00 00 03;Salon Grâce;"Bonjour {nom}, comme promis, voici le lien de Web4All : giving-back-deafsync.vercel.app. Il reste des places, on réserve la vôtre ?"\n';
+
+  /* ---------- Statistiques ---------- */
+  function stats(list) {
+    const s = { total: list.length, en_attente: 0, ouvert: 0, envoye: 0, echec: 0, ignore: 0 };
+    list.forEach((d) => { s[d.status] = (s[d.status] || 0) + 1; });
+    s.ready = s.total - s.echec;
+    s.pending = s.en_attente + s.ouvert;
+    return s;
+  }
+  const campaignDrafts = (cid) => S.drafts.filter((d) => d.campaignId === cid);
+
+  /* ---------- Icônes ---------- */
+  const I = {
+    dashboard: '<path d="M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z"/>',
+    plus: '<path d="M12 5v14M5 12h14"/>',
+    drafts: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+    campaigns: '<path d="M3 7h18M3 12h18M3 17h12"/>',
+    history: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/>',
+    settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+    more: '<circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/>',
+    lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+    upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/>',
+    download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/>',
+    send: '<path d="M22 2 11 13M22 2l-7 20-4-9-9-4 20-7z"/>',
+    search: '<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>',
+    close: '<path d="M18 6 6 18M6 6l12 12"/>',
+    check: '<path d="M20 6 9 17l-5-5"/>',
+    trash: '<path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/>',
+    edit: '<path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
+    user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+    left: '<path d="m15 18-6-6 6-6"/>',
+    right: '<path d="m9 18 6-6-6-6"/>',
+    pause: '<path d="M8 5v14M16 5v14"/>',
+    play: '<path d="m7 4 13 8-13 8z"/>',
+    skip: '<path d="m5 4 10 8-10 8zM19 5v14"/>',
+    stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+    file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/>',
+    alert: '<circle cx="12" cy="12" r="9"/><path d="M12 8v4M12 16h.01"/>',
+    clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+    users: '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8"/>',
+    undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/>',
+    whatsapp: '<path d="M20.5 3.5A11.8 11.8 0 0 0 1.9 17.8L.3 23.7l6-1.6A11.8 11.8 0 0 0 20.5 3.5zM12.1 21.6a9.8 9.8 0 0 1-5-1.4l-.4-.2-3.6.9 1-3.5-.2-.4a9.8 9.8 0 1 1 8.2 4.6zm5.4-7.3c-.3-.2-1.8-.9-2-1s-.5-.1-.7.1-.8 1-1 1.2-.4.2-.7.1a8 8 0 0 1-4-3.5c-.3-.5.3-.5.9-1.6.1-.2 0-.4 0-.5l-.9-2.2c-.2-.6-.5-.5-.7-.5h-.6a1.1 1.1 0 0 0-.8.4 3.4 3.4 0 0 0-1 2.5 5.9 5.9 0 0 0 1.2 3.1 13.5 13.5 0 0 0 5.2 4.6c1.9.8 2.7.9 3.6.8a3.1 3.1 0 0 0 2-1.4 2.5 2.5 0 0 0 .2-1.4c-.1-.1-.3-.2-.7-.4z"/>'
+  };
+  const icon = (name, cls = '') => name === 'whatsapp'
+    ? '<svg class="ic ' + cls + '" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">' + I.whatsapp + '</svg>'
+    : '<svg class="ic ' + cls + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + I[name] + '</svg>';
+
+  /* ---------- Navigation ---------- */
+  const NAV = [
+    { id: 'dashboard', label: 'Tableau de bord', short: 'Accueil', icon: 'dashboard' },
+    { id: 'nouvelle', label: 'Nouvelle campagne', short: 'Nouvelle', icon: 'plus' },
+    { id: 'brouillons', label: 'Brouillons', short: 'Brouillons', icon: 'drafts' },
+    { id: 'campagnes', label: 'Campagnes', short: 'Campagnes', icon: 'campaigns' },
+    { id: 'historique', label: 'Historique', short: 'Historique', icon: 'history' },
+    { id: 'parametres', label: 'Paramètres', short: 'Paramètres', icon: 'settings' }
+  ];
+  const LOGO = '<span class="logo">Web<b>4</b>All</span><span class="logo-sub">Messagerie</span>';
+
+  function route() {
+    const h = location.hash.replace(/^#\/?/, '');
+    const [path, qs] = h.split('?');
+    const params = new URLSearchParams(qs || '');
+    const id = NAV.some((n) => n.id === path) ? path : 'dashboard';
+    return { id, params };
+  }
+
+  function renderChrome(active) {
+    const pendingCount = S.drafts.filter((d) => d.status === 'en_attente').length;
+    $('#sidebar').innerHTML =
+      '<div class="brand">' + LOGO + '</div>' +
+      '<nav class="side-nav">' + NAV.map((n) =>
+        '<a href="#/' + n.id + '" class="side-link' + (n.id === active ? ' active' : '') + '"' + (n.id === active ? ' aria-current="page"' : '') + '>' +
+        icon(n.icon) + '<span>' + n.label + '</span>' +
+        (n.id === 'brouillons' && pendingCount ? '<em class="count">' + fmtNum(pendingCount) + '</em>' : '') + '</a>').join('') +
+      '</nav>' +
+      '<div class="side-foot">' +
+      (S.settings.pinHash ? '<button class="side-link" data-action="lock">' + icon('lock') + '<span>Verrouiller</span></button>' : '') +
+      '<p class="side-note">Une initiative <strong>DeafSync</strong></p></div>';
+
+    const cur = NAV.find((n) => n.id === active);
+    $('#topbar').innerHTML = '<div class="brand">' + LOGO + '</div><span class="top-title">' + esc(cur.label) + '</span>';
+
+    const mobile = ['dashboard', 'nouvelle', 'brouillons', 'campagnes'];
+    $('#bottomnav').innerHTML = mobile.map((id) => {
+      const n = NAV.find((x) => x.id === id);
+      return '<a href="#/' + id + '" class="bn' + (id === active ? ' active' : '') + '" aria-label="' + n.label + '">' + icon(n.icon) + '<span>' + n.short + '</span>' +
+        (id === 'brouillons' && pendingCount ? '<em class="dot"></em>' : '') + '</a>';
+    }).join('') +
+      '<button class="bn' + (['historique', 'parametres'].includes(active) ? ' active' : '') + '" data-action="more-menu" aria-label="Plus">' + icon('more') + '<span>Plus</span></button>';
+  }
+
+  /* ---------- État de l'interface ---------- */
+  const ui = { campaign: 'all', status: 'all', q: '', selected: new Set(), limit: 60, histType: 'all', pending: null, modalDraft: null, modalList: [] };
+
+  function render() {
+    const r = route();
+    if (r.id === 'brouillons' && r.params.get('c')) {
+      ui.campaign = r.params.get('c');
+      ui.status = 'all';
+      ui.selected.clear();
+      history.replaceState(null, '', '#/brouillons');
+    }
+    renderChrome(r.id);
+    const views = { dashboard: viewDashboard, nouvelle: viewNew, brouillons: viewDrafts, campagnes: viewCampaigns, historique: viewHistory, parametres: viewSettings };
+    $('#app').innerHTML = '<div class="page page-' + r.id + '">' + views[r.id]() + '</div>';
+    if (r.id === 'nouvelle') bindDropzone();
+    if (r.id === 'parametres') fillApiSteps();
+  }
+
+  function refresh() {
+    const y = window.scrollY;
+    const focus = document.activeElement && document.activeElement.id;
+    const caret = focus && document.activeElement.selectionStart;
+    render();
+    window.scrollTo(0, y);
+    if (focus && $('#' + focus)) {
+      const el = $('#' + focus);
+      el.focus();
+      if (caret != null && el.setSelectionRange) el.setSelectionRange(caret, caret);
+    }
+  }
+
+  /* ---------- Vues ---------- */
+  function pageHead(title, sub, actions = '') {
+    return '<div class="page-head"><div><h1>' + title + '</h1>' + (sub ? '<p class="sub">' + sub + '</p>' : '') + '</div>' +
+      (actions ? '<div class="head-actions">' + actions + '</div>' : '') + '</div>';
+  }
+
+  function emptyView(title, text, actions) {
+    return '<div class="empty"><div class="empty-ic">' + icon('drafts') + '</div><h2>' + title + '</h2><p>' + text + '</p><div class="empty-actions">' + actions + '</div></div>';
+  }
+
+  function viewDashboard() {
+    const st = stats(S.drafts);
+    const head = pageHead('Tableau de bord', 'Vos messages WhatsApp en un coup d\'œil.',
+      '<a class="btn btn-primary" href="#/nouvelle">' + icon('upload') + 'Importer un CSV</a>');
+    if (!S.drafts.length) {
+      return head + emptyView('Bienvenue sur Web4All Messagerie',
+        'Importez un fichier CSV avec deux colonnes, Numéro et Message. Chaque ligne devient un brouillon prêt à envoyer sur WhatsApp.',
+        '<a class="btn btn-primary" href="#/nouvelle">' + icon('upload') + 'Importer un fichier CSV</a>' +
+        '<button class="btn btn-ghost" data-action="sample">' + icon('download') + 'Télécharger un exemple de CSV</button>');
+    }
+    const rate = st.ready ? Math.round((st.envoye / st.ready) * 100) : 0;
+    const kpis = [
+      { k: 'Contacts importés', v: st.total, ic: 'users', cls: 'k-navy' },
+      { k: 'Brouillons prêts', v: st.ready, ic: 'drafts', cls: 'k-gold' },
+      { k: 'Envoyés', v: st.envoye, ic: 'check', cls: 'k-green' },
+      { k: 'En attente', v: st.pending, ic: 'clock', cls: 'k-blue' },
+      { k: 'Échecs', v: st.echec, ic: 'alert', cls: 'k-coral' }
+    ];
+    const last = S.campaigns.slice().sort((a, b) => b.createdAt - a.createdAt)[0];
+    let lastHtml = '';
+    if (last) {
+      const ls = stats(campaignDrafts(last.id));
+      const lr = ls.ready ? Math.round((ls.envoye / ls.ready) * 100) : 0;
+      lastHtml = '<section class="panel"><div class="panel-head"><h2>Dernière campagne</h2><a class="link" href="#/campagnes">Toutes les campagnes</a></div>' +
+        '<div class="last-camp"><div><h3>' + esc(last.name) + '</h3><p class="muted">' + fmtDate(last.createdAt) + ' · ' + plural(ls.total, 'contact', 'contacts') + '</p></div>' +
+        '<div class="progress"><span style="width:' + lr + '%"></span></div>' +
+        '<p class="camp-line"><b>' + fmtNum(ls.envoye) + '</b> ' + (ls.envoye > 1 ? 'envoyés' : 'envoyé') + ' · <b>' + fmtNum(ls.pending) + '</b> en attente · <b>' + fmtNum(ls.echec) + '</b> ' + (ls.echec > 1 ? 'échecs' : 'échec') + '</p>' +
+        '<a class="btn btn-primary" href="#/brouillons?c=' + esc(last.id) + '">' + icon('send') + 'Reprendre</a></div></section>';
+    }
+    const recent = S.history.slice(0, 6);
+    return head +
+      '<div class="kpis">' + kpis.map((x) => '<div class="kpi ' + x.cls + '"><span class="kpi-ic">' + icon(x.ic) + '</span><b>' + fmtNum(x.v) + '</b><span>' + x.k + '</span></div>').join('') + '</div>' +
+      '<section class="panel rate"><div class="panel-head"><h2>Taux d\'envoi</h2><b class="rate-num">' + rate + ' %</b></div>' +
+      '<div class="progress big"><span style="width:' + rate + '%"></span></div>' +
+      '<p class="muted">' + fmtNum(st.envoye) + ' messages envoyés sur ' + fmtNum(st.ready) + ' brouillons prêts.</p></section>' +
+      '<div class="grid-2">' + lastHtml +
+      '<section class="panel"><div class="panel-head"><h2>Activité récente</h2><a class="link" href="#/historique">Historique</a></div>' +
+      (recent.length ? '<ul class="feed">' + recent.map(feedItem).join('') + '</ul>' : '<p class="muted">Aucune activité pour l\'instant.</p>') +
+      '</section></div>';
+  }
+
+  function feedItem(h) {
+    const ic = { import: 'upload', envoi: 'send', groupe: 'send', modif: 'edit', echec: 'alert', suppression: 'trash', systeme: 'settings' }[h.type] || 'clock';
+    return '<li class="feed-item t-' + h.type + '"><span class="feed-ic">' + icon(ic) + '</span><div><p>' + esc(h.text) + '</p><time>' + fmtDateTime(h.at) + '</time></div></li>';
+  }
+
+  function viewNew() {
+    const head = pageHead('Nouvelle campagne', 'Importez vos contacts : chaque ligne devient un brouillon personnalisé.');
+    if (ui.pending) return head + viewPreview(ui.pending);
+    return head +
+      '<div class="grid-new">' +
+      '<section class="panel">' +
+      '<label class="dropzone" id="dropzone" for="file-csv" tabindex="0">' +
+      '<span class="dz-ic">' + icon('upload') + '</span>' +
+      '<strong>Glissez votre fichier CSV ici</strong><span class="muted">ou</span>' +
+      '<span class="btn btn-primary">Choisir un fichier</span>' +
+      '<span class="muted small">Fichier .csv ou .txt, encodé en UTF-8</span>' +
+      '<input type="file" id="file-csv" accept=".csv,.txt,text/csv,text/plain" hidden></label>' +
+      '<details class="paste"><summary>Ou coller le contenu CSV</summary>' +
+      '<textarea id="paste-csv" rows="6" placeholder="Numéro;Message&#10;+229 01 97 00 00 00;Bonjour, ..."></textarea>' +
+      '<button class="btn btn-dark" data-action="analyze-paste">Analyser le texte</button></details>' +
+      '</section>' +
+      '<aside class="panel format"><h2>Format attendu</h2>' +
+      '<p>Deux colonnes obligatoires, une ligne par contact :</p>' +
+      '<div class="code">Numéro;Message<br>+229 01 97 00 00 01;Bonjour, ...</div>' +
+      '<ul class="tips"><li>Une colonne <b>Nom</b> est facultative : écrivez <b>{nom}</b> dans le message pour l\'insérer.</li>' +
+      '<li>Séparateur virgule, point-virgule ou tabulation : il est détecté tout seul.</li>' +
+      '<li>Un numéro sans indicatif reçoit l\'indicatif +' + esc(S.settings.defaultCountry) + ' (modifiable dans les paramètres).</li>' +
+      '<li>N\'importez que des contacts qui ont accepté d\'être contactés.</li></ul>' +
+      '<button class="btn btn-ghost" data-action="sample">' + icon('download') + 'Télécharger l\'exemple</button></aside>' +
+      '</div>';
+  }
+
+  function viewPreview(p) {
+    const dflt = (p.fileName ? p.fileName.replace(/\.[^.]+$/, '') : 'Campagne') + ' — ' + new Date().toLocaleDateString('fr-FR', { day: 'numeric', month: 'long' });
+    const sample = p.ready.slice(0, 5);
+    return '<section class="panel preview">' +
+      '<div class="preview-stats">' +
+      '<div class="ps ok"><b>' + fmtNum(p.ready.length) + '</b><span>' + (p.ready.length > 1 ? 'brouillons prêts' : 'brouillon prêt') + '</span></div>' +
+      '<div class="ps bad"><b>' + fmtNum(p.invalid.length) + '</b><span>' + (p.invalid.length > 1 ? 'lignes en erreur' : 'ligne en erreur') + '</span></div>' +
+      '<div class="ps dup"><b>' + fmtNum(p.dups) + '</b><span>' + (p.dups > 1 ? 'doublons écartés' : 'doublon écarté') + '</span></div></div>' +
+      (sample.length ? '<h3>Aperçu</h3><div class="mini-cards">' + sample.map((d) =>
+        '<div class="mini"><div class="mini-top">' + avatar(d.name, d.phone) + '<div><b>' + esc(d.name || fmtPhone(d.phone)) + '</b><span>' + esc(fmtPhone(d.phone)) + '</span></div></div><p>' + esc(d.message) + '</p></div>').join('') + '</div>' : '') +
+      (p.invalid.length ? '<details class="errors"><summary>' + (p.invalid.length > 1 ? 'Voir les ' + p.invalid.length + ' lignes en erreur' : 'Voir la ligne en erreur') + '</summary><ul>' +
+        p.invalid.slice(0, 50).map((d) => '<li>Ligne ' + d.line + ' : <b>' + esc(d.phoneRaw || '(vide)') + '</b> — ' + esc(d.error) + '</li>').join('') + '</ul>' +
+        '<p class="muted small">Ces lignes seront gardées avec le statut « Échec » pour que vous puissiez les corriger.</p></details>' : '') +
+      '<div class="field"><label for="camp-name">Nom de la campagne</label><input id="camp-name" type="text" maxlength="80" value="' + esc(dflt) + '"></div>' +
+      '<div class="row-actions"><button class="btn btn-ghost" data-action="cancel-import">Annuler</button>' +
+      '<button class="btn btn-primary" data-action="create-drafts"' + (p.ready.length + p.invalid.length ? '' : ' disabled') + '>' + icon('drafts') + 'Créer les brouillons</button></div>' +
+      '</section>';
+  }
+
+  function avatar(name, phone) {
+    const label = (name || '').trim();
+    const initials = label ? label.split(/\s+/).slice(0, 2).map((w) => w[0]).join('').toUpperCase() : '';
+    let h = 0; const seed = label || phone || '';
+    for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) % 360;
+    return '<span class="avatar" style="--h:' + h + '">' + (initials ? esc(initials) : icon('user')) + '</span>';
+  }
+
+  function badge(status) {
+    return '<span class="badge b-' + status + '">' + STATUS[status] + '</span>';
+  }
+
+  function filteredDrafts() {
+    const q = normKey(ui.q);
+    const qDigits = ui.q.replace(/\D/g, '');
+    return S.drafts.filter((d) => {
+      if (ui.campaign !== 'all' && d.campaignId !== ui.campaign) return false;
+      if (ui.status !== 'all' && d.status !== ui.status) return false;
+      if (ui.q) {
+        const hit = (qDigits && d.phone.includes(qDigits)) || normKey(d.name).includes(q) || normKey(d.message).includes(q);
+        if (!hit) return false;
+      }
+      return true;
+    });
+  }
+
+  function viewDrafts() {
+    if (ui.campaign !== 'all' && !getCampaign(ui.campaign)) ui.campaign = 'all';
+    const head = pageHead('Brouillons', 'Relisez, modifiez et envoyez chaque message.',
+      '<button class="btn btn-wa" data-action="bulk-confirm"' + (S.drafts.some((d) => d.status === 'en_attente') ? '' : ' disabled') + '>' + icon('whatsapp') + 'Envoyer tous les messages</button>');
+    if (!S.drafts.length) {
+      return head + emptyView('Aucun brouillon', 'Importez un fichier CSV pour créer vos premiers brouillons.',
+        '<a class="btn btn-primary" href="#/nouvelle">' + icon('upload') + 'Importer un fichier CSV</a>');
+    }
+    const base = ui.campaign === 'all' ? S.drafts : campaignDrafts(ui.campaign);
+    const st = stats(base);
+    const list = filteredDrafts();
+    const shown = list.slice(0, ui.limit);
+    const chips = [['all', 'Tous', st.total]].concat(Object.keys(STATUS).map((k) => [k, STATUS[k], st[k]]));
+    const sel = ui.selected.size;
+    return head +
+      '<div class="toolbar">' +
+      '<div class="tb-row">' +
+      '<select id="f-campaign" aria-label="Campagne"><option value="all">Toutes les campagnes</option>' +
+      S.campaigns.slice().sort((a, b) => b.createdAt - a.createdAt).map((c) => '<option value="' + esc(c.id) + '"' + (c.id === ui.campaign ? ' selected' : '') + '>' + esc(c.name) + '</option>').join('') + '</select>' +
+      '<label class="search">' + icon('search') + '<input id="f-search" type="search" placeholder="Numéro, nom ou mot-clé" value="' + esc(ui.q) + '"></label>' +
+      '</div>' +
+      '<div class="chips" role="tablist">' + chips.map(([k, l, n]) =>
+        '<button class="chip' + (ui.status === k ? ' on' : '') + (k !== 'all' ? ' c-' + k : '') + '" data-action="filter-status" data-v="' + k + '" role="tab" aria-selected="' + (ui.status === k) + '">' + l + ' <em>' + fmtNum(n) + '</em></button>').join('') + '</div>' +
+      '</div>' +
+      '<div class="selbar' + (sel ? ' on' : '') + '">' +
+      '<label class="check"><input type="checkbox" data-action="select-all"' + (sel && sel >= list.length && list.length ? ' checked' : '') + '><span>' + (sel ? plural(sel, 'sélectionné', 'sélectionnés') : 'Tout sélectionner (' + fmtNum(list.length) + ')') + '</span></label>' +
+      (sel ? '<div class="sel-actions"><button class="btn btn-sm btn-wa" data-action="bulk-confirm">' + icon('whatsapp') + 'Envoyer la sélection</button>' +
+        '<button class="btn btn-sm btn-ghost" data-action="sel-status" data-v="envoye">Marquer envoyé</button>' +
+        '<button class="btn btn-sm btn-ghost" data-action="sel-status" data-v="en_attente">Remettre en attente</button>' +
+        '<button class="btn btn-sm btn-ghost" data-action="sel-status" data-v="ignore">Ignorer</button>' +
+        '<button class="btn btn-sm btn-danger-ghost" data-action="sel-delete">' + icon('trash') + 'Supprimer</button>' +
+        '<button class="btn btn-sm btn-link" data-action="sel-clear">Désélectionner</button></div>' : '') +
+      '</div>' +
+      (list.length ? '<div class="cards">' + shown.map(draftCard).join('') + '</div>' +
+        (list.length > shown.length ? '<div class="more"><button class="btn btn-ghost" data-action="more">Afficher plus (' + fmtNum(list.length - shown.length) + ' restants)</button></div>' : '')
+        : '<div class="empty small"><p>Aucun brouillon ne correspond à ces filtres.</p><button class="btn btn-ghost" data-action="reset-filters">Effacer les filtres</button></div>');
+  }
+
+  function draftCard(d) {
+    const camp = ui.campaign === 'all' ? getCampaign(d.campaignId) : null;
+    const checked = ui.selected.has(d.id);
+    const date = d.sentAt ? 'Envoyé le ' + fmtDateTime(d.sentAt) : 'Modifié le ' + fmtDateTime(d.updatedAt);
+    return '<article class="draft-card s-' + d.status + (checked ? ' selected' : '') + '" data-action="open-draft" data-id="' + esc(d.id) + '" tabindex="0" aria-label="Brouillon pour ' + esc(d.name || fmtPhone(d.phone)) + '">' +
+      '<div class="dc-top">' +
+      '<label class="dc-check" data-stop="1"><input type="checkbox" data-action="toggle-select" data-id="' + esc(d.id) + '"' + (checked ? ' checked' : '') + ' aria-label="Sélectionner"></label>' +
+      avatar(d.name, d.phone) +
+      '<div class="dc-who"><b>' + esc(d.name || showPhone(d) || 'Sans numéro') + '</b><span>' + esc(d.name ? showPhone(d) : (camp ? camp.name : '')) + '</span></div>' +
+      badge(d.status) + '</div>' +
+      '<div class="bubble"><p>' + esc(d.message || '(message vide)') + '</p></div>' +
+      (d.error ? '<p class="dc-error">' + icon('alert') + esc(d.error) + '</p>' : '') +
+      '<div class="dc-foot"><span class="muted small">' + date + (camp ? ' · ' + esc(camp.name) : '') + '</span>' +
+      '<div class="dc-actions">' +
+      '<button class="icon-btn" data-action="open-draft" data-id="' + esc(d.id) + '" aria-label="Ouvrir le brouillon">' + icon('edit') + '</button>' +
+      '<button class="icon-btn wa" data-action="send-one" data-id="' + esc(d.id) + '" aria-label="Envoyer sur WhatsApp"' + (d.status === 'echec' ? ' disabled' : '') + '>' + icon('whatsapp') + '</button>' +
+      '</div></div></article>';
+  }
+
+  function viewCampaigns() {
+    const head = pageHead('Campagnes', 'Chaque import crée une campagne.', '<a class="btn btn-primary" href="#/nouvelle">' + icon('plus') + 'Nouvelle campagne</a>');
+    if (!S.campaigns.length) return head + emptyView('Aucune campagne', 'Votre première campagne apparaîtra ici après un import.', '<a class="btn btn-primary" href="#/nouvelle">' + icon('upload') + 'Importer un fichier CSV</a>');
+    return head + '<div class="camp-grid">' + S.campaigns.slice().sort((a, b) => b.createdAt - a.createdAt).map((c) => {
+      const s = stats(campaignDrafts(c.id));
+      const r = s.ready ? Math.round((s.envoye / s.ready) * 100) : 0;
+      return '<article class="camp-card"><div class="cc-head"><div><h3>' + esc(c.name) + '</h3><p class="muted small">' + fmtDate(c.createdAt) + (c.fileName ? ' · ' + esc(c.fileName) : '') + '</p></div><b class="cc-rate">' + r + ' %</b></div>' +
+        '<div class="progress"><span style="width:' + r + '%"></span></div>' +
+        '<div class="cc-stats"><span><b>' + fmtNum(s.total) + '</b>' + (s.total > 1 ? 'contacts' : 'contact') + '</span><span class="g"><b>' + fmtNum(s.envoye) + '</b>' + (s.envoye > 1 ? 'envoyés' : 'envoyé') + '</span><span class="bl"><b>' + fmtNum(s.pending) + '</b>en attente</span><span class="co"><b>' + fmtNum(s.echec) + '</b>' + (s.echec > 1 ? 'échecs' : 'échec') + '</span></div>' +
+        '<div class="cc-actions"><a class="btn btn-sm btn-primary" href="#/brouillons?c=' + esc(c.id) + '">Voir les brouillons</a>' +
+        '<button class="btn btn-sm btn-ghost" data-action="camp-export" data-id="' + esc(c.id) + '">' + icon('download') + 'Exporter</button>' +
+        '<button class="btn btn-sm btn-ghost" data-action="camp-rename" data-id="' + esc(c.id) + '">' + icon('edit') + 'Renommer</button>' +
+        '<button class="btn btn-sm btn-danger-ghost" data-action="camp-delete" data-id="' + esc(c.id) + '">' + icon('trash') + 'Supprimer</button></div></article>';
+    }).join('') + '</div>';
+  }
+
+  function viewHistory() {
+    const head = pageHead('Historique', 'Tout ce qui s\'est passé sur la plateforme.',
+      S.history.length ? '<button class="btn btn-ghost" data-action="clear-history">' + icon('trash') + 'Vider l\'historique</button>' : '');
+    if (!S.history.length) return head + emptyView('Historique vide', 'Les imports et les envois apparaîtront ici.', '<a class="btn btn-primary" href="#/nouvelle">Importer un fichier CSV</a>');
+    const list = S.history.filter((h) => ui.histType === 'all' || h.type === ui.histType).slice(0, 300);
+    const groups = {};
+    list.forEach((h) => {
+      const k = new Date(h.at).toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+      (groups[k] = groups[k] || []).push(h);
+    });
+    return head +
+      '<div class="chips">' + [['all', 'Tout']].concat(Object.entries(HIST_TYPES)).map(([k, l]) =>
+        '<button class="chip' + (ui.histType === k ? ' on' : '') + '" data-action="hist-filter" data-v="' + k + '">' + l + '</button>').join('') + '</div>' +
+      (list.length ? Object.entries(groups).map(([day, items]) => '<section class="panel tl"><h2 class="tl-day">' + esc(day) + '</h2><ul class="feed">' + items.map(feedItem).join('') + '</ul></section>').join('')
+        : '<div class="empty small"><p>Aucune entrée de ce type.</p></div>');
+  }
+
+  function viewSettings() {
+    const s = S.settings;
+    const pinOk = !!(window.crypto && crypto.subtle);
+    return pageHead('Paramètres', 'Réglez l\'envoi et protégez l\'accès.') +
+      '<div class="settings">' +
+      '<section class="panel"><h2>Envoi</h2>' +
+      '<div class="field"><label for="set-interval">Intervalle entre deux messages (envoi groupé)</label>' +
+      '<div class="inline"><input id="set-interval" type="number" min="10" max="300" step="5" value="' + s.interval + '"><span class="muted">secondes</span></div>' +
+      '<p class="hint">30 secondes par défaut. Ce délai règle le rythme pour rester dans un usage normal de WhatsApp.</p></div>' +
+      '<label class="switch"><input id="set-auto" type="checkbox"' + (s.autoConfirm ? ' checked' : '') + '><span class="sw"></span><span>Considérer un message comme envoyé dès son ouverture dans WhatsApp</span></label>' +
+      '<p class="hint">Désactivé, le message reste « Ouvert dans WhatsApp » jusqu\'à ce que vous le marquiez envoyé.</p>' +
+      '<div class="field"><label for="set-cc">Indicatif pays par défaut</label><div class="inline"><span class="prefix">+</span><input id="set-cc" type="text" inputmode="numeric" maxlength="4" value="' + esc(s.defaultCountry) + '"></div>' +
+      '<p class="hint">Ajouté aux numéros importés sans indicatif. 229 = Bénin.</p></div>' +
+      '<button class="btn btn-primary" data-action="save-settings">' + icon('check') + 'Enregistrer</button></section>' +
+
+      '<section class="panel"><h2>Envoi WhatsApp</h2>' +
+      '<div class="status-line"><span class="pulse"></span><div><b>Mode lien direct — prêt</b><p class="muted small">Chaque message s\'ouvre pré-rempli dans WhatsApp : vous appuyez sur « Envoyer ». Aucun compte Meta n\'est nécessaire.</p></div></div>' +
+      '<button class="btn btn-wa" data-action="test-send">' + icon('whatsapp') + 'Envoyer un message test</button>' +
+      '<details class="api"><summary>API officielle WhatsApp Business (bientôt)</summary><div id="api-steps"></div></details></section>' +
+
+      '<section class="panel"><h2>Sécurité</h2>' +
+      (pinOk ? (s.pinHash
+        ? '<p>Un code PIN protège l\'accès sur cet appareil.</p><div class="row-actions left"><button class="btn btn-ghost" data-action="pin-set">Changer le code</button><button class="btn btn-danger-ghost" data-action="pin-remove">Retirer le code</button><button class="btn btn-dark" data-action="lock">' + icon('lock') + 'Verrouiller maintenant</button></div>'
+        : '<p>Ajoutez un code PIN pour protéger l\'accès sur cet appareil.</p><button class="btn btn-dark" data-action="pin-set">' + icon('lock') + 'Définir un code PIN</button>')
+        : '<p class="muted">Le verrouillage par code demande une connexion sécurisée (https).</p>') +
+      '<p class="hint">Protège l\'accès sur cet appareil. Les données restent dans ce navigateur : elles ne sont envoyées à aucun serveur.</p></section>' +
+
+      '<section class="panel"><h2>Données</h2>' +
+      '<p class="muted">' + plural(S.campaigns.length, 'campagne', 'campagnes') + ' · ' + plural(S.drafts.length, 'brouillon', 'brouillons') + '. Faites une sauvegarde régulière : vider le navigateur efface les données.</p>' +
+      '<div class="row-actions left"><button class="btn btn-ghost" data-action="backup">' + icon('download') + 'Exporter une sauvegarde</button>' +
+      '<button class="btn btn-ghost" data-action="restore">' + icon('upload') + 'Restaurer une sauvegarde</button>' +
+      '<button class="btn btn-danger-ghost" data-action="wipe">' + icon('trash') + 'Tout effacer</button></div></section>' +
+      '</div>';
+  }
+
+  const API_STEPS =
+    '<p class="api-intro">Aujourd\'hui, la plateforme ouvre chaque message dans WhatsApp et vous appuyez sur « Envoyer ». Pour un envoi 100 % automatique, il faut l\'API officielle WhatsApp Business de Meta. Voici les étapes.</p>' +
+    '<ol class="api-list">' +
+    '<li><strong>Créer un compte Meta Business</strong> sur business.facebook.com, au nom de DeafSync, puis demander la vérification de l\'entreprise.</li>' +
+    '<li><strong>Créer une application</strong> sur developers.facebook.com et y ajouter le produit « WhatsApp ».</li>' +
+    '<li><strong>Ajouter un numéro dédié</strong> et le vérifier par SMS ou appel. Ce numéro ne doit pas être utilisé en même temps sur l\'application WhatsApp du téléphone.</li>' +
+    '<li><strong>Créer un utilisateur système</strong> et générer un jeton d\'accès permanent.</li>' +
+    '<li><strong>Ajouter un moyen de paiement</strong> : Meta facture chaque message de prospection (environ 0,02 $ par message marketing en Afrique de l\'Ouest).</li>' +
+    '<li><strong>Faire approuver des modèles de message</strong> (templates). C\'est obligatoire pour écrire en premier à quelqu\'un : le texte libre n\'est autorisé que dans les 24 h qui suivent un message du contact.</li>' +
+    '<li><strong>Mettre en place un petit serveur</strong> (Vercel, Cloudflare Workers…) qui garde le jeton secret et envoie les messages. Un site GitHub Pages ne peut pas cacher un jeton : il ne doit jamais être saisi ici.</li>' +
+    '<li><strong>Brancher la plateforme</strong> sur ce serveur : les boutons « Envoyer » passeront alors par l\'API, avec les mêmes brouillons et la même file d\'attente.</li>' +
+    '</ol>' +
+    '<p class="api-note">Limites de départ : 250 contacts différents par 24 h pour un nouveau compte, puis la limite augmente avec la qualité des échanges. Chaque contact doit avoir accepté de recevoir vos messages (l\'appel préalable compte comme accord).</p>';
+
+  function fillApiSteps() { const el = $('#api-steps'); if (el) el.innerHTML = API_STEPS; }
+
+  /* ---------- Import ---------- */
+  function bindDropzone() {
+    const dz = $('#dropzone'), input = $('#file-csv');
+    if (!dz) return;
+    input.addEventListener('change', () => { if (input.files[0]) readFile(input.files[0]); input.value = ''; });
+    ['dragenter', 'dragover'].forEach((e) => dz.addEventListener(e, (ev) => { ev.preventDefault(); dz.classList.add('over'); }));
+    ['dragleave', 'drop'].forEach((e) => dz.addEventListener(e, (ev) => { ev.preventDefault(); dz.classList.remove('over'); }));
+    dz.addEventListener('drop', (ev) => { const f = ev.dataTransfer.files[0]; if (f) readFile(f); });
+    dz.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); input.click(); } });
+  }
+
+  function readFile(file) {
+    if (file.size > 5 * 1024 * 1024) { toast('Fichier trop lourd (5 Mo maximum).', 'error'); return; }
+    const fr = new FileReader();
+    fr.onload = () => runAnalysis(String(fr.result), file.name);
+    fr.onerror = () => toast('Impossible de lire ce fichier.', 'error');
+    fr.readAsText(file, 'UTF-8');
+  }
+
+  function runAnalysis(text, fileName) {
+    const res = analyzeCSV(text, fileName);
+    if (res.error) { toast(res.error, 'error'); return; }
+    ui.pending = res;
+    refresh();
+    window.scrollTo(0, 0);
+  }
+
+  function createDrafts() {
+    const p = ui.pending;
+    if (!p) return;
+    const name = ($('#camp-name').value || '').trim() || 'Campagne du ' + fmtDate(Date.now());
+    const now = Date.now();
+    const camp = { id: uid(), name, createdAt: now, fileName: p.fileName || '' };
+    S.campaigns.push(camp);
+    const mk = (d, status, error) => ({ id: uid(), campaignId: camp.id, phone: d.phone, phoneRaw: d.phoneRaw, name: d.name, message: d.message, status, error: error || null, updatedAt: now, sentAt: null });
+    p.ready.forEach((d) => S.drafts.push(mk(d, 'en_attente')));
+    p.invalid.forEach((d) => S.drafts.push(mk(d, 'echec', d.error)));
+    log('import', 'Campagne « ' + name + ' » : ' + plural(p.ready.length, 'brouillon créé', 'brouillons créés') + (p.invalid.length ? ', ' + plural(p.invalid.length, 'ligne en erreur', 'lignes en erreur') : '') + (p.dups ? ', ' + plural(p.dups, 'doublon écarté', 'doublons écartés') : '') + '.');
+    save();
+    ui.pending = null;
+    toast(plural(p.ready.length, 'brouillon créé', 'brouillons créés') + '.', 'success');
+    location.hash = '#/brouillons?c=' + camp.id;
+  }
+
+  /* ---------- Envoi individuel ---------- */
+  function markOpened(d) {
+    const prev = { status: d.status, sentAt: d.sentAt };
+    d.status = S.settings.autoConfirm ? 'envoye' : 'ouvert';
+    d.sentAt = Date.now();
+    d.updatedAt = Date.now();
+    return prev;
+  }
+
+  function sendOne(id) {
+    const d = getDraft(id);
+    if (!d) return;
+    const p = normPhone(d.phone, S.settings.defaultCountry);
+    if (!p.valid) { toast('Numéro invalide : corrigez-le avant d\'envoyer.', 'error'); openDraft(id); return; }
+    if (!d.message.trim()) { toast('Le message est vide.', 'error'); return; }
+    const w = window.open(waUrl(p.digits, d.message), WIN_NAME);
+    if (!w) { toast('Le navigateur a bloqué l\'ouverture de WhatsApp. Autorisez les fenêtres pop-up pour ce site.', 'error'); return; }
+    const prev = markOpened(d);
+    log('envoi', 'Message ' + (d.status === 'envoye' ? 'envoyé' : 'ouvert dans WhatsApp') + ' : ' + (d.name ? d.name + ' (' + fmtPhone(d.phone) + ')' : fmtPhone(d.phone)) + '.');
+    save();
+    refreshKeepModal();
+    toast(d.status === 'envoye' ? 'Marqué comme envoyé.' : 'Ouvert dans WhatsApp.', 'success', {
+      label: 'Annuler', fn: () => { d.status = prev.status; d.sentAt = prev.sentAt; save(); refreshKeepModal(); }
+    });
+  }
+
+  function refreshKeepModal() {
+    refresh();
+    if (ui.modalDraft && $('.modal-draft')) openDraft(ui.modalDraft, true);
+  }
+
+  /* ---------- Modale brouillon ---------- */
+  function openDraft(id, keepList) {
+    const d = getDraft(id);
+    if (!d) return;
+    if (!keepList || !ui.modalList.includes(id)) ui.modalList = filteredDrafts().map((x) => x.id);
+    if (!ui.modalList.includes(id)) ui.modalList = [id];
+    ui.modalDraft = id;
+    const i = ui.modalList.indexOf(id);
+    const camp = getCampaign(d.campaignId);
+    const p = normPhone(d.phone || d.phoneRaw, S.settings.defaultCountry);
+    openModal(
+      '<div class="modal-head"><div class="mh-who">' + avatar(d.name, d.phone) + '<div><h2 id="modal-title">' + esc(d.name || showPhone(d) || 'Brouillon') + '</h2><p class="muted small">' + esc(camp ? camp.name : '') + ' · ' + (i + 1) + ' / ' + ui.modalList.length + '</p></div></div>' +
+      '<div class="mh-nav"><button class="icon-btn" data-action="draft-prev" aria-label="Brouillon précédent"' + (i <= 0 ? ' disabled' : '') + '>' + icon('left') + '</button>' +
+      '<button class="icon-btn" data-action="draft-next" aria-label="Brouillon suivant"' + (i >= ui.modalList.length - 1 ? ' disabled' : '') + '>' + icon('right') + '</button>' +
+      '<button class="icon-btn" data-action="close-modal" aria-label="Fermer">' + icon('close') + '</button></div></div>' +
+      '<div class="modal-body draft-body">' +
+      '<div class="draft-form">' +
+      '<div class="field"><label for="d-phone">Numéro WhatsApp</label><input id="d-phone" type="tel" value="' + esc(p.valid ? fmtPhone(p.digits) : (d.phoneRaw || d.phone)) + '"><p class="hint" id="d-phone-hint"></p></div>' +
+      '<div class="field"><label for="d-name">Nom <span class="muted">(facultatif)</span></label><input id="d-name" type="text" maxlength="80" value="' + esc(d.name) + '"></div>' +
+      '<div class="field"><label for="d-msg">Message</label><textarea id="d-msg" rows="8">' + esc(d.message) + '</textarea><p class="hint right" id="d-count"></p></div>' +
+      '<div class="field"><label>Statut</label><div class="status-pick">' + badge(d.status) +
+      '<select id="d-status" aria-label="Changer le statut">' + Object.keys(STATUS).map((k) => '<option value="' + k + '"' + (k === d.status ? ' selected' : '') + '>' + STATUS[k] + '</option>').join('') + '</select></div>' +
+      (d.sentAt ? '<p class="hint">Envoyé le ' + fmtDateTime(d.sentAt) + '</p>' : '') + '</div>' +
+      '</div>' +
+      '<div class="wa-preview" aria-label="Aperçu WhatsApp"><div class="wa-bar">' + avatar(d.name, d.phone) + '<span id="pv-name">' + esc(d.name || fmtPhone(d.phone)) + '</span></div>' +
+      '<div class="wa-wall"><div class="wa-bubble"><p id="pv-msg"></p><span class="wa-time">' + new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) + ' ✓✓</span></div></div></div>' +
+      '</div>' +
+      '<div class="modal-foot"><button class="btn btn-danger-ghost" data-action="draft-delete">' + icon('trash') + 'Supprimer</button>' +
+      '<div class="mf-right"><button class="btn btn-ghost" data-action="draft-save">Enregistrer</button>' +
+      '<button class="btn btn-wa" data-action="draft-send">' + icon('whatsapp') + 'Envoyer sur WhatsApp</button></div></div>',
+      'modal-draft');
+    const upd = () => {
+      const msg = $('#d-msg').value;
+      $('#pv-msg').textContent = msg || ' ';
+      $('#d-count').textContent = fmtNum(msg.length) + ' caractères';
+      const pp = normPhone($('#d-phone').value, S.settings.defaultCountry);
+      const hint = $('#d-phone-hint');
+      hint.textContent = pp.valid ? '✓ ' + fmtPhone(pp.digits) : 'Numéro invalide : ajoutez l\'indicatif, par exemple +229 01 97 00 00 00';
+      hint.className = 'hint ' + (pp.valid ? 'ok' : 'bad');
+      $('#pv-name').textContent = $('#d-name').value.trim() || (pp.valid ? fmtPhone(pp.digits) : '');
+    };
+    ['#d-msg', '#d-phone', '#d-name'].forEach((s) => $(s).addEventListener('input', upd));
+    upd();
+  }
+
+  function saveDraftFromModal(silent) {
+    const d = getDraft(ui.modalDraft);
+    if (!d) return null;
+    const p = normPhone($('#d-phone').value, S.settings.defaultCountry);
+    const msg = $('#d-msg').value;
+    const name = $('#d-name').value.trim();
+    const status = $('#d-status').value;
+    const changed = p.digits !== d.phone || msg !== d.message || name !== d.name || status !== d.status;
+    d.phoneRaw = $('#d-phone').value.trim();
+    d.phone = p.digits;
+    d.message = msg;
+    d.name = name;
+    if (status !== d.status) {
+      d.status = status;
+      d.sentAt = status === 'envoye' ? (d.sentAt || Date.now()) : (status === 'ouvert' ? d.sentAt : null);
+    }
+    if (d.status === 'echec' && p.valid && msg.trim() && changed) { d.status = 'en_attente'; }
+    d.error = !p.valid ? 'Numéro invalide' : (!msg.trim() ? 'Message vide' : null);
+    if (d.error && d.status === 'en_attente') d.status = 'echec';
+    d.updatedAt = Date.now();
+    if (changed) log('modif', 'Brouillon modifié : ' + (d.name || fmtPhone(d.phone)) + '.');
+    save();
+    if (!silent) toast('Brouillon enregistré.', 'success');
+    return d;
+  }
+
+  /* ---------- Envoi groupé ---------- */
+  const Q = { ids: [], i: 0, win: null, timer: null, left: 0, paused: false, running: false, opened: 0, failed: 0, skipped: 0, startedAt: 0, blocked: false };
+
+  function bulkTargets() {
+    if (ui.selected.size) return S.drafts.filter((d) => ui.selected.has(d.id) && (d.status === 'en_attente' || d.status === 'ouvert'));
+    const base = ui.campaign === 'all' ? S.drafts : campaignDrafts(ui.campaign);
+    return base.filter((d) => d.status === 'en_attente');
+  }
+
+  function bulkConfirm() {
+    if (Q.running) { toast('Un envoi groupé est déjà en cours.', 'info'); return; }
+    const t = bulkTargets();
+    if (!t.length) { toast('Aucun message en attente à envoyer.', 'info'); return; }
+    const iv = S.settings.interval;
+    const scope = ui.selected.size ? 'la sélection' : (ui.campaign === 'all' ? 'toutes les campagnes' : '« ' + (getCampaign(ui.campaign) || {}).name + ' »');
+    openModal(
+      '<div class="modal-head"><h2 id="modal-title">Envoyer tous les messages</h2><button class="icon-btn" data-action="close-modal" aria-label="Fermer">' + icon('close') + '</button></div>' +
+      '<div class="modal-body">' +
+      '<div class="recap"><div><b>' + fmtNum(t.length) + '</b><span>' + (t.length > 1 ? 'messages' : 'message') + '</span></div><div><b>' + iv + ' s</b><span>entre chaque</span></div><div><b>' + fmtDuration(Math.max(0, (t.length - 1) * iv)) + '</b><span>durée estimée</span></div></div>' +
+      '<p>Envoi pour ' + esc(scope) + '. Une fenêtre WhatsApp va s\'ouvrir, puis chaque message s\'y chargera l\'un après l\'autre, toutes les ' + iv + ' secondes. <b>Appuyez sur « Envoyer » dans WhatsApp à chaque message.</b></p>' +
+      '<ul class="tips"><li>Gardez cette page ouverte pendant l\'envoi.</li><li>Vous pouvez mettre en pause, passer un message ou arrêter à tout moment.</li>' +
+      '<li>Si rien ne s\'ouvre, autorisez les fenêtres pop-up pour ce site.</li></ul></div>' +
+      '<div class="modal-foot"><span></span><div class="mf-right"><button class="btn btn-ghost" data-action="close-modal">Annuler</button>' +
+      '<button class="btn btn-wa" data-action="bulk-start">' + icon('whatsapp') + 'Lancer l\'envoi</button></div></div>', 'modal-confirm');
+  }
+
+  function bulkStart() {
+    const t = bulkTargets();
+    closeModal();
+    if (!t.length) return;
+    Object.assign(Q, { ids: t.map((d) => d.id), i: 0, win: null, left: 0, paused: false, running: true, opened: 0, failed: 0, skipped: 0, startedAt: Date.now(), blocked: false });
+    // Le premier message s'ouvre dans le geste de l'utilisateur, sinon le navigateur bloque la fenêtre.
+    processCurrent(true);
+    clearInterval(Q.timer);
+    Q.timer = setInterval(tick, 1000);
+    renderQueue();
+  }
+
+  function processCurrent(fromGesture) {
+    while (Q.i < Q.ids.length) {
+      const d = getDraft(Q.ids[Q.i]);
+      if (!d || !(d.status === 'en_attente' || d.status === 'ouvert')) { Q.i++; continue; }
+      const p = normPhone(d.phone, S.settings.defaultCountry);
+      if (!p.valid || !d.message.trim()) {
+        d.status = 'echec'; d.error = !p.valid ? 'Numéro invalide' : 'Message vide'; d.updatedAt = Date.now();
+        Q.failed++; Q.i++;
+        log('echec', 'Envoi impossible : ' + (d.name || d.phoneRaw || 'contact') + ' — ' + d.error + '.');
+        continue;
+      }
+      const url = waUrl(p.digits, d.message);
+      let ok = false;
+      try {
+        if (Q.win && !Q.win.closed) { Q.win.location.href = url; ok = true; }
+        else { Q.win = window.open(url, WIN_NAME); ok = !!Q.win; }
+      } catch (e) {
+        Q.win = window.open(url, WIN_NAME); ok = !!Q.win;
+      }
+      if (!ok) {
+        Q.paused = true; Q.blocked = true;
+        save(); refresh(); renderQueue();
+        toast('Autorisez les fenêtres pop-up pour ce site, puis cliquez sur « Reprendre ».', 'error');
+        return;
+      }
+      Q.blocked = false;
+      markOpened(d);
+      d.error = null;
+      Q.opened++; Q.i++;
+      Q.left = S.settings.interval;
+      save(); refresh(); renderQueue();
+      return;
+    }
+    finishQueue();
+  }
+
+  function tick() {
+    if (!Q.running || Q.paused) return;
+    if (Q.left > 0) Q.left--;
+    if (Q.left <= 0) processCurrent(false);
+    else renderQueue();
+  }
+
+  function finishQueue(stopped) {
+    clearInterval(Q.timer);
+    if (!Q.running) return;
+    Q.running = false;
+    const remaining = Q.ids.slice(Q.i).filter((id) => { const d = getDraft(id); return d && d.status === 'en_attente'; }).length;
+    const txt = (stopped ? 'Envoi groupé arrêté' : 'Envoi groupé terminé') + ' : ' + plural(Q.opened, 'message ouvert', 'messages ouverts') +
+      (Q.failed ? ', ' + plural(Q.failed, 'échec', 'échecs') : '') + (Q.skipped ? ', ' + plural(Q.skipped, 'passé', 'passés') : '') +
+      (stopped && remaining ? ', ' + remaining + ' encore en attente' : '') + '.';
+    log('groupe', txt);
+    save();
+    $('#queue-panel').hidden = true;
+    document.body.classList.remove('has-queue');
+    refresh();
+    toast(txt, stopped ? 'info' : 'success');
+  }
+
+  function renderQueue() {
+    const panel = $('#queue-panel');
+    if (!Q.running) { panel.hidden = true; document.body.classList.remove('has-queue'); return; }
+    panel.hidden = false;
+    document.body.classList.add('has-queue');
+    const total = Q.ids.length;
+    const done = Math.min(Q.i, total);
+    const pct = total ? Math.round((done / total) * 100) : 0;
+    const next = Q.i < total ? getDraft(Q.ids[Q.i]) : null;
+    const nextLabel = next ? esc(next.name || fmtPhone(next.phone)) : '—';
+    let line;
+    if (Q.blocked) line = '<span class="q-warn">' + icon('alert') + 'Fenêtre bloquée : autorisez les pop-up puis reprenez.</span>';
+    else if (Q.paused) line = 'En pause · suivant : <b>' + nextLabel + '</b>';
+    else if (next) line = 'Suivant dans <b class="q-count">' + Q.left + ' s</b> : <b>' + nextLabel + '</b>';
+    else line = 'Dernier message ouvert.';
+    panel.innerHTML =
+      '<div class="q-top"><div class="q-title">' + icon('whatsapp') + '<b>Envoi groupé</b><span class="q-num">' + done + ' / ' + total + '</span></div>' +
+      '<div class="q-btns">' +
+      (Q.paused ? '<button class="icon-btn" data-action="q-resume" aria-label="Reprendre">' + icon('play') + '</button>' : '<button class="icon-btn" data-action="q-pause" aria-label="Pause">' + icon('pause') + '</button>') +
+      '<button class="icon-btn" data-action="q-skip" aria-label="Passer le suivant"' + (next ? '' : ' disabled') + '>' + icon('skip') + '</button>' +
+      '<button class="icon-btn danger" data-action="q-stop" aria-label="Arrêter">' + icon('stop') + '</button></div></div>' +
+      '<div class="progress"><span style="width:' + pct + '%"></span></div>' +
+      '<p class="q-line">' + line + '</p>';
+  }
+
+  /* ---------- Modales et notifications ---------- */
+  let lastFocus = null;
+  function openModal(html, cls) {
+    const root = $('#modal-root');
+    if (!root.firstChild) lastFocus = document.activeElement;
+    root.innerHTML = '<div class="overlay" data-action="overlay"><div class="modal ' + (cls || '') + '" role="dialog" aria-modal="true" aria-labelledby="modal-title">' + html + '</div></div>';
+    document.body.classList.add('no-scroll');
+    const f = $('.modal input, .modal textarea, .modal .btn-wa, .modal .btn-primary', root);
+    if (f && window.matchMedia('(pointer:fine)').matches) f.focus();
+  }
+  function closeModal() {
+    $('#modal-root').innerHTML = '';
+    document.body.classList.remove('no-scroll');
+    ui.modalDraft = null;
+    if (lastFocus && document.contains(lastFocus)) lastFocus.focus();
+  }
+
+  function dialog({ title, text = '', input = null, okLabel = 'Confirmer', danger = false }) {
+    return new Promise((resolve) => {
+      openModal('<div class="modal-head"><h2 id="modal-title">' + title + '</h2><button class="icon-btn" data-action="dlg-cancel" aria-label="Fermer">' + icon('close') + '</button></div>' +
+        '<form class="modal-body" id="dlg-form">' + (text ? '<p>' + text + '</p>' : '') +
+        (input ? '<div class="field"><label for="dlg-input">' + esc(input.label || '') + '</label><input id="dlg-input" type="' + (input.type || 'text') + '" ' + (input.attrs || '') + ' value="' + esc(input.value || '') + '" placeholder="' + esc(input.placeholder || '') + '" autocomplete="off"></div><p class="hint bad" id="dlg-err"></p>' : '') +
+        '</form><div class="modal-foot"><span></span><div class="mf-right"><button class="btn btn-ghost" data-action="dlg-cancel">Annuler</button>' +
+        '<button class="btn ' + (danger ? 'btn-danger' : 'btn-primary') + '" data-action="dlg-ok">' + okLabel + '</button></div></div>', 'modal-small');
+      const inp = $('#dlg-input');
+      if (inp) { inp.focus(); inp.select && inp.select(); }
+      dialog.resolve = (v) => { dialog.resolve = null; closeModal(); resolve(v); };
+      $('#dlg-form').addEventListener('submit', (e) => { e.preventDefault(); dialog.resolve(inp ? inp.value : true); });
+    });
+  }
+  const confirmBox = (title, text, okLabel, danger) => dialog({ title, text, okLabel, danger });
+
+  function toast(text, type = 'info', action) {
+    const root = $('#toast-root');
+    const el = document.createElement('div');
+    el.className = 'toast t-' + type;
+    el.innerHTML = '<span>' + esc(text) + '</span>' + (action ? '<button class="toast-btn">' + icon('undo') + esc(action.label) + '</button>' : '');
+    if (action) $('.toast-btn', el).addEventListener('click', () => { action.fn(); el.remove(); });
+    root.appendChild(el);
+    while (root.children.length > 3) root.firstChild.remove();
+    setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 300); }, action ? 7000 : 4000);
+  }
+
+  function moreMenu() {
+    openModal('<div class="modal-head"><h2 id="modal-title">Plus</h2><button class="icon-btn" data-action="close-modal" aria-label="Fermer">' + icon('close') + '</button></div>' +
+      '<div class="modal-body sheet">' +
+      '<a class="sheet-link" href="#/historique" data-action="close-modal">' + icon('history') + 'Historique</a>' +
+      '<a class="sheet-link" href="#/parametres" data-action="close-modal">' + icon('settings') + 'Paramètres</a>' +
+      (S.settings.pinHash ? '<button class="sheet-link" data-action="lock">' + icon('lock') + 'Verrouiller</button>' : '') +
+      '</div>', 'modal-sheet');
+  }
+
+  /* ---------- Code PIN ---------- */
+  async function sha256(text) {
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('web4all:' + text));
+    return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function showLock() {
+    if (Q.running) { Q.paused = true; renderQueue(); }
+    closeModal();
+    let el = $('#lock');
+    if (!el) { el = document.createElement('div'); el.id = 'lock'; document.body.appendChild(el); }
+    el.innerHTML = '<form class="lock-box" id="lock-form"><div class="brand">' + LOGO + '</div><span class="lock-ic">' + icon('lock') + '</span>' +
+      '<h1>Accès protégé</h1><p class="muted">Entrez votre code PIN pour ouvrir la plateforme.</p>' +
+      '<input id="lock-pin" type="password" inputmode="numeric" maxlength="8" autocomplete="current-password" aria-label="Code PIN">' +
+      '<p class="hint bad" id="lock-err"></p><button class="btn btn-primary btn-block" type="submit">Déverrouiller</button></form>';
+    document.body.classList.add('locked');
+    $('#lock-pin').focus();
+    $('#lock-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const v = $('#lock-pin').value;
+      if (await sha256(v) === S.settings.pinHash) {
+        el.remove();
+        document.body.classList.remove('locked');
+      } else {
+        $('#lock-err').textContent = 'Code incorrect.';
+        $('#lock-pin').value = '';
+        el.querySelector('.lock-box').classList.remove('shake');
+        void el.offsetWidth;
+        el.querySelector('.lock-box').classList.add('shake');
+      }
+    });
+  }
+
+  async function pinSet() {
+    const v = await dialog({ title: S.settings.pinHash ? 'Changer le code PIN' : 'Définir un code PIN', text: 'De 4 à 8 chiffres. Notez-le : sans lui, il faudra vider les données du navigateur.', input: { label: 'Nouveau code', type: 'password', attrs: 'inputmode="numeric" maxlength="8"' }, okLabel: 'Continuer' });
+    if (v == null) return;
+    if (!/^\d{4,8}$/.test(v)) { toast('Le code doit contenir 4 à 8 chiffres.', 'error'); return; }
+    const v2 = await dialog({ title: 'Confirmer le code PIN', input: { label: 'Saisissez-le à nouveau', type: 'password', attrs: 'inputmode="numeric" maxlength="8"' }, okLabel: 'Enregistrer' });
+    if (v2 == null) return;
+    if (v2 !== v) { toast('Les deux codes ne correspondent pas.', 'error'); return; }
+    S.settings.pinHash = await sha256(v);
+    log('systeme', 'Code PIN défini.');
+    save(); refresh();
+    toast('Code PIN enregistré.', 'success');
+  }
+
+  async function pinRemove() {
+    const v = await dialog({ title: 'Retirer le code PIN', input: { label: 'Code actuel', type: 'password', attrs: 'inputmode="numeric" maxlength="8"' }, okLabel: 'Retirer', danger: true });
+    if (v == null) return;
+    if (await sha256(v) !== S.settings.pinHash) { toast('Code incorrect.', 'error'); return; }
+    S.settings.pinHash = null;
+    log('systeme', 'Code PIN retiré.');
+    save(); refresh();
+    toast('Code PIN retiré.', 'success');
+  }
+
+  /* ---------- Actions ---------- */
+  const actions = {
+    'sample': () => download('exemple-web4all.csv', SAMPLE_CSV, 'text/csv;charset=utf-8'),
+    'analyze-paste': () => { const t = $('#paste-csv').value; if (!t.trim()) { toast('Collez d\'abord le contenu CSV.', 'error'); return; } runAnalysis(t, 'Texte collé'); },
+    'cancel-import': () => { ui.pending = null; refresh(); },
+    'create-drafts': createDrafts,
+    'filter-status': (el) => { ui.status = el.dataset.v; ui.limit = 60; refresh(); },
+    'reset-filters': () => { ui.status = 'all'; ui.q = ''; ui.campaign = 'all'; refresh(); },
+    'more': () => { ui.limit += 60; refresh(); },
+    'toggle-select': (el) => { const id = el.dataset.id; el.checked ? ui.selected.add(id) : ui.selected.delete(id); refresh(); },
+    'select-all': (el) => { if (el.checked) filteredDrafts().forEach((d) => ui.selected.add(d.id)); else ui.selected.clear(); refresh(); },
+    'sel-clear': () => { ui.selected.clear(); refresh(); },
+    'sel-status': (el) => {
+      const v = el.dataset.v; let n = 0;
+      ui.selected.forEach((id) => { const d = getDraft(id); if (d && !(v !== 'ignore' && d.status === 'echec' && d.error)) { d.status = v; d.sentAt = v === 'envoye' ? (d.sentAt || Date.now()) : null; d.updatedAt = Date.now(); n++; } });
+      log('modif', plural(n, 'brouillon marqué', 'brouillons marqués') + ' « ' + STATUS[v] + ' ».');
+      ui.selected.clear(); save(); refresh(); toast(plural(n, 'brouillon mis à jour', 'brouillons mis à jour') + '.', 'success');
+    },
+    'sel-delete': async () => {
+      const n = ui.selected.size;
+      if (!await confirmBox('Supprimer ' + plural(n, 'brouillon', 'brouillons') + ' ?', 'Cette action est définitive.', 'Supprimer', true)) return;
+      S.drafts = S.drafts.filter((d) => !ui.selected.has(d.id));
+      log('suppression', plural(n, 'brouillon supprimé', 'brouillons supprimés') + '.');
+      ui.selected.clear(); save(); refresh(); toast(plural(n, 'brouillon supprimé', 'brouillons supprimés') + '.', 'success');
+    },
+    'open-draft': (el) => openDraft(el.dataset.id),
+    'send-one': (el) => sendOne(el.dataset.id),
+    'draft-prev': () => { saveDraftFromModal(true); const i = ui.modalList.indexOf(ui.modalDraft); if (i > 0) { openDraft(ui.modalList[i - 1], true); refreshBehind(); } },
+    'draft-next': () => { saveDraftFromModal(true); const i = ui.modalList.indexOf(ui.modalDraft); if (i < ui.modalList.length - 1) { openDraft(ui.modalList[i + 1], true); refreshBehind(); } },
+    'draft-save': () => { const d = saveDraftFromModal(); if (d) refreshKeepModal(); },
+    'draft-send': () => { const d = saveDraftFromModal(true); if (d) sendOne(d.id); },
+    'draft-delete': async () => {
+      const id = ui.modalDraft; const d = getDraft(id);
+      if (!await confirmBox('Supprimer ce brouillon ?', esc(d.name || fmtPhone(d.phone)) + ' sera retiré de la campagne.', 'Supprimer', true)) { openDraft(id, true); return; }
+      S.drafts = S.drafts.filter((x) => x.id !== id); ui.selected.delete(id);
+      log('suppression', 'Brouillon supprimé : ' + (d.name || fmtPhone(d.phone)) + '.');
+      save(); refresh(); toast('Brouillon supprimé.', 'success');
+    },
+    'close-modal': () => dismissModal(),
+    'overlay': (el, ev) => { if (ev.target === el) dismissModal(); },
+    'dlg-ok': () => { const inp = $('#dlg-input'); dialog.resolve && dialog.resolve(inp ? inp.value : true); },
+    'dlg-cancel': () => dialog.resolve && dialog.resolve(null),
+    'bulk-confirm': bulkConfirm,
+    'bulk-start': bulkStart,
+    'q-pause': () => { Q.paused = true; renderQueue(); },
+    'q-resume': () => {
+      Q.paused = false;
+      if (Q.blocked || Q.left <= 0) processCurrent(true); // geste utilisateur : la fenêtre peut s'ouvrir
+      renderQueue();
+    },
+    'q-skip': () => { if (Q.i < Q.ids.length) { Q.i++; Q.skipped++; if (Q.i >= Q.ids.length) finishQueue(); else renderQueue(); } },
+    'q-stop': () => finishQueue(true),
+    'camp-export': (el) => {
+      const c = getCampaign(el.dataset.id); if (!c) return;
+      const q = (v) => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
+      const rows = campaignDrafts(c.id).map((d) => [fmtPhone(d.phone) || d.phoneRaw, d.name, d.message, STATUS[d.status], d.sentAt ? new Date(d.sentAt).toLocaleString('fr-FR') : ''].map(q).join(';'));
+      download(c.name.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-') + '.csv', '﻿' + ['Numéro', 'Nom', 'Message', 'Statut', 'Date d\'envoi'].map(q).join(';') + '\n' + rows.join('\n'), 'text/csv;charset=utf-8');
+    },
+    'camp-rename': async (el) => {
+      const c = getCampaign(el.dataset.id); if (!c) return;
+      const v = await dialog({ title: 'Renommer la campagne', input: { label: 'Nouveau nom', value: c.name, attrs: 'maxlength="80"' }, okLabel: 'Renommer' });
+      if (v == null || !v.trim()) return;
+      log('modif', 'Campagne « ' + c.name + ' » renommée en « ' + v.trim() + ' ».');
+      c.name = v.trim(); save(); refresh();
+    },
+    'camp-delete': async (el) => {
+      const c = getCampaign(el.dataset.id); if (!c) return;
+      const n = campaignDrafts(c.id).length;
+      if (!await confirmBox('Supprimer la campagne ?', '« ' + esc(c.name) + ' » et ses ' + plural(n, 'brouillon', 'brouillons') + ' seront supprimés définitivement.', 'Supprimer', true)) return;
+      S.drafts = S.drafts.filter((d) => d.campaignId !== c.id);
+      S.campaigns = S.campaigns.filter((x) => x.id !== c.id);
+      if (ui.campaign === c.id) ui.campaign = 'all';
+      log('suppression', 'Campagne supprimée : « ' + c.name + ' » (' + plural(n, 'brouillon', 'brouillons') + ').');
+      save(); refresh(); toast('Campagne supprimée.', 'success');
+    },
+    'hist-filter': (el) => { ui.histType = el.dataset.v; refresh(); },
+    'clear-history': async () => {
+      if (!await confirmBox('Vider l\'historique ?', 'Les brouillons et campagnes sont conservés.', 'Vider', true)) return;
+      S.history = []; save(); refresh();
+    },
+    'save-settings': () => {
+      const iv = parseInt($('#set-interval').value, 10);
+      const cc = ($('#set-cc').value || '').replace(/\D/g, '');
+      if (!(iv >= 10 && iv <= 300)) { toast('Choisissez un intervalle entre 10 et 300 secondes.', 'error'); return; }
+      if (!/^\d{1,4}$/.test(cc)) { toast('Indicatif pays invalide.', 'error'); return; }
+      S.settings.interval = iv; S.settings.autoConfirm = $('#set-auto').checked; S.settings.defaultCountry = cc;
+      log('systeme', 'Paramètres mis à jour (intervalle ' + iv + ' s).');
+      save(); refresh(); toast('Paramètres enregistrés.', 'success');
+    },
+    'test-send': async () => {
+      const v = await dialog({ title: 'Envoyer un message test', text: 'Entrez votre propre numéro WhatsApp pour vérifier que tout fonctionne.', input: { label: 'Numéro', type: 'tel', placeholder: '+229 01 97 00 00 00' }, okLabel: 'Ouvrir WhatsApp' });
+      if (v == null) return;
+      const p = normPhone(v, S.settings.defaultCountry);
+      if (!p.valid) { toast('Numéro invalide.', 'error'); return; }
+      const w = window.open(waUrl(p.digits, 'Test Web4All Messagerie : la plateforme fonctionne.'), WIN_NAME);
+      if (!w) toast('Autorisez les fenêtres pop-up pour ce site.', 'error');
+    },
+    'pin-set': pinSet,
+    'pin-remove': pinRemove,
+    'lock': () => showLock(),
+    'backup': () => {
+      const d = new Date();
+      download('web4all-sauvegarde-' + d.toISOString().slice(0, 10) + '.json', JSON.stringify({ app: 'web4all', version: 1, exportedAt: d.toISOString(), data: { ...S, settings: { ...S.settings } } }, null, 2), 'application/json');
+      toast('Sauvegarde téléchargée.', 'success');
+    },
+    'restore': () => $('#file-json').click(),
+    'wipe': async () => {
+      if (!await confirmBox('Tout effacer ?', 'Campagnes, brouillons, historique et paramètres seront supprimés de ce navigateur.', 'Continuer', true)) return;
+      const v = await dialog({ title: 'Confirmation finale', text: 'Tapez <b>EFFACER</b> pour confirmer.', input: { label: 'Confirmation' }, okLabel: 'Tout effacer', danger: true });
+      if (v == null || v.trim().toUpperCase() !== 'EFFACER') { toast('Rien n\'a été effacé.', 'info'); return; }
+      S = emptyState(); ui.selected.clear(); ui.campaign = 'all'; save(); refresh(); toast('Toutes les données ont été effacées.', 'success');
+    },
+    'more-menu': moreMenu
+  };
+
+  // Fermeture : un brouillon modifié est enregistré automatiquement.
+  function dismissModal() {
+    if (dialog.resolve) { dialog.resolve(null); return; }
+    if (ui.modalDraft && $('.modal-draft')) { saveDraftFromModal(true); closeModal(); refresh(); return; }
+    closeModal();
+  }
+
+  // Met à jour la page derrière la modale sans la fermer.
+  function refreshBehind() {
+    const html = $('#modal-root').innerHTML;
+    const keep = ui.modalDraft;
+    refresh();
+    if (keep && !$('#modal-root').innerHTML) $('#modal-root').innerHTML = html;
+  }
+
+  document.addEventListener('click', (ev) => {
+    const el = ev.target.closest('[data-action]');
+    if (!el) return;
+    const name = el.dataset.action;
+    // La case à cocher d'une carte ne doit pas ouvrir la modale.
+    if (name === 'open-draft' && ev.target.closest('[data-stop]')) return;
+    if (name === 'toggle-select' || name === 'select-all') return; // géré par 'change'
+    if (el.tagName === 'A' && name === 'close-modal') { closeModal(); return; }
+    if (actions[name]) { if (el.tagName === 'BUTTON' || el.tagName === 'A') ev.preventDefault(); actions[name](el, ev); }
+  });
+
+  document.addEventListener('change', (ev) => {
+    const el = ev.target;
+    if (el.dataset.action === 'toggle-select' || el.dataset.action === 'select-all') { actions[el.dataset.action](el); return; }
+    if (el.id === 'f-campaign') { ui.campaign = el.value; ui.selected.clear(); ui.limit = 60; refresh(); }
+    if (el.id === 'd-status') { const b = $('.status-pick .badge'); if (b) b.outerHTML = badge(el.value); }
+  });
+
+  let searchTimer;
+  document.addEventListener('input', (ev) => {
+    if (ev.target.id === 'f-search') {
+      clearTimeout(searchTimer);
+      const v = ev.target.value;
+      searchTimer = setTimeout(() => { ui.q = v; ui.limit = 60; refresh(); }, 180);
+    }
+  });
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && $('#modal-root').firstChild) {
+      dismissModal();
+    }
+    if ((ev.key === 'Enter' || ev.key === ' ') && ev.target.classList && ev.target.classList.contains('draft-card')) {
+      ev.preventDefault(); openDraft(ev.target.dataset.id);
+    }
+    if ($('.modal-draft') && ev.altKey && (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft')) {
+      actions[ev.key === 'ArrowRight' ? 'draft-next' : 'draft-prev']();
+    }
+  });
+
+  $('#file-json').addEventListener('change', (ev) => {
+    const f = ev.target.files[0];
+    ev.target.value = '';
+    if (!f) return;
+    const fr = new FileReader();
+    fr.onload = async () => {
+      let data;
+      try { const j = JSON.parse(fr.result); data = j.data || j; } catch (e) { data = null; }
+      if (!data || !Array.isArray(data.drafts) || !Array.isArray(data.campaigns)) { toast('Ce fichier n\'est pas une sauvegarde Web4All.', 'error'); return; }
+      if (!await confirmBox('Restaurer cette sauvegarde ?', plural(data.campaigns.length, 'campagne', 'campagnes') + ' et ' + plural(data.drafts.length, 'brouillon', 'brouillons') + '. Les données actuelles seront remplacées.', 'Restaurer', true)) return;
+      S = { campaigns: data.campaigns, drafts: data.drafts, history: data.history || [], settings: { ...DEFAULT_SETTINGS, ...(data.settings || {}) } };
+      log('systeme', 'Sauvegarde restaurée.');
+      save(); ui.selected.clear(); ui.campaign = 'all'; refresh(); toast('Sauvegarde restaurée.', 'success');
+    };
+    fr.readAsText(f, 'UTF-8');
+  });
+
+  window.addEventListener('hashchange', () => { closeModal(); render(); $('#app').focus({ preventScroll: true }); window.scrollTo(0, 0); });
+  window.addEventListener('beforeunload', (ev) => { if (Q.running) { ev.preventDefault(); ev.returnValue = ''; } });
+  window.addEventListener('storage', (ev) => { if (ev.key === KEY && !Q.running) { S = load(); refresh(); } });
+
+  render();
+  if (S.settings.pinHash && window.crypto && crypto.subtle) showLock();
+})();
