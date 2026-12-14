@@ -6,7 +6,7 @@
 
   /* ---------- Données ---------- */
   const KEY = 'web4all.v1';
-  const DEFAULT_SETTINGS = { interval: 30, autoConfirm: true, defaultCountry: '229', pinHash: null };
+  const DEFAULT_SETTINGS = { autoConfirm: true, defaultCountry: '229', pinHash: null };
   const STATUS = {
     en_attente: 'En attente',
     ouvert: 'Ouvert dans WhatsApp',
@@ -15,7 +15,7 @@
     ignore: 'Ignoré'
   };
   const HIST_TYPES = {
-    import: 'Import', envoi: 'Envoi', groupe: 'Envoi groupé', modif: 'Modification',
+    import: 'Import', envoi: 'Envoi', modif: 'Modification',
     echec: 'Échec', suppression: 'Suppression', systeme: 'Système'
   };
   const WIN_NAME = 'web4all_wa';
@@ -287,7 +287,6 @@
     const views = { dashboard: viewDashboard, nouvelle: viewNew, brouillons: viewDrafts, campagnes: viewCampaigns, historique: viewHistory, parametres: viewSettings };
     $('#app').innerHTML = '<div class="page page-' + r.id + '">' + views[r.id]() + '</div>';
     if (r.id === 'nouvelle') bindDropzone();
-    if (r.id === 'parametres') fillApiSteps();
   }
 
   function refresh() {
@@ -434,7 +433,7 @@
   function viewDrafts() {
     if (ui.campaign !== 'all' && !getCampaign(ui.campaign)) ui.campaign = 'all';
     const head = pageHead('Brouillons', 'Relisez, modifiez et envoyez chaque message.',
-      '<button class="btn btn-wa" data-action="bulk-confirm"' + (S.drafts.some((d) => d.status === 'en_attente') ? '' : ' disabled') + '>' + icon('whatsapp') + 'Envoyer tous les messages</button>');
+      '<a class="btn btn-primary" href="#/nouvelle">' + icon('upload') + 'Importer un CSV</a>');
     if (!S.drafts.length) {
       return head + emptyView('Aucun brouillon', 'Importez un fichier CSV pour créer vos premiers brouillons.',
         '<a class="btn btn-primary" href="#/nouvelle">' + icon('upload') + 'Importer un fichier CSV</a>');
@@ -457,7 +456,7 @@
       '</div>' +
       '<div class="selbar' + (sel ? ' on' : '') + '">' +
       '<label class="check"><input type="checkbox" data-action="select-all"' + (sel && sel >= list.length && list.length ? ' checked' : '') + '><span>' + (sel ? plural(sel, 'sélectionné', 'sélectionnés') : 'Tout sélectionner (' + fmtNum(list.length) + ')') + '</span></label>' +
-      (sel ? '<div class="sel-actions"><button class="btn btn-sm btn-wa" data-action="bulk-confirm">' + icon('whatsapp') + 'Envoyer la sélection</button>' +
+      (sel ? '<div class="sel-actions">' +
         '<button class="btn btn-sm btn-ghost" data-action="sel-status" data-v="envoye">Marquer envoyé</button>' +
         '<button class="btn btn-sm btn-ghost" data-action="sel-status" data-v="en_attente">Remettre en attente</button>' +
         '<button class="btn btn-sm btn-ghost" data-action="sel-status" data-v="ignore">Ignorer</button>' +
@@ -527,9 +526,6 @@
     return pageHead('Paramètres', 'Réglez l\'envoi et protégez l\'accès.') +
       '<div class="settings">' +
       '<section class="panel"><h2>Envoi</h2>' +
-      '<div class="field"><label for="set-interval">Intervalle entre deux messages (envoi groupé)</label>' +
-      '<div class="inline"><input id="set-interval" type="number" min="10" max="300" step="5" value="' + s.interval + '"><span class="muted">secondes</span></div>' +
-      '<p class="hint">30 secondes par défaut. Ce délai règle le rythme pour rester dans un usage normal de WhatsApp.</p></div>' +
       '<label class="switch"><input id="set-auto" type="checkbox"' + (s.autoConfirm ? ' checked' : '') + '><span class="sw"></span><span>Considérer un message comme envoyé dès son ouverture dans WhatsApp</span></label>' +
       '<p class="hint">Désactivé, le message reste « Ouvert dans WhatsApp » jusqu\'à ce que vous le marquiez envoyé.</p>' +
       '<div class="field"><label for="set-cc">Indicatif pays par défaut</label><div class="inline"><span class="prefix">+</span><input id="set-cc" type="text" inputmode="numeric" maxlength="4" value="' + esc(s.defaultCountry) + '"></div>' +
@@ -537,9 +533,8 @@
       '<button class="btn btn-primary" data-action="save-settings">' + icon('check') + 'Enregistrer</button></section>' +
 
       '<section class="panel"><h2>Envoi WhatsApp</h2>' +
-      '<div class="status-line"><span class="pulse"></span><div><b>Mode lien direct — prêt</b><p class="muted small">Chaque message s\'ouvre pré-rempli dans WhatsApp : vous appuyez sur « Envoyer ». Aucun compte Meta n\'est nécessaire.</p></div></div>' +
-      '<button class="btn btn-wa" data-action="test-send">' + icon('whatsapp') + 'Envoyer un message test</button>' +
-      '<details class="api"><summary>API officielle WhatsApp Business (bientôt)</summary><div id="api-steps"></div></details></section>' +
+      '<div class="status-line"><span class="pulse"></span><div><b>Envoi un par un — prêt</b><p class="muted small">Chaque message s\'ouvre pré-rempli dans WhatsApp : vous appuyez sur « Envoyer ». C\'est gratuit : aucun compte Meta ni abonnement n\'est nécessaire.</p></div></div>' +
+      '<button class="btn btn-wa" data-action="test-send">' + icon('whatsapp') + 'Envoyer un message test</button></section>' +
 
       '<section class="panel"><h2>Sécurité</h2>' +
       (pinOk ? (s.pinHash
@@ -555,22 +550,6 @@
       '<button class="btn btn-danger-ghost" data-action="wipe">' + icon('trash') + 'Tout effacer</button></div></section>' +
       '</div>';
   }
-
-  const API_STEPS =
-    '<p class="api-intro">Aujourd\'hui, la plateforme ouvre chaque message dans WhatsApp et vous appuyez sur « Envoyer ». Pour un envoi 100 % automatique, il faut l\'API officielle WhatsApp Business de Meta. Voici les étapes.</p>' +
-    '<ol class="api-list">' +
-    '<li><strong>Créer un compte Meta Business</strong> sur business.facebook.com, au nom de DeafSync, puis demander la vérification de l\'entreprise.</li>' +
-    '<li><strong>Créer une application</strong> sur developers.facebook.com et y ajouter le produit « WhatsApp ».</li>' +
-    '<li><strong>Ajouter un numéro dédié</strong> et le vérifier par SMS ou appel. Ce numéro ne doit pas être utilisé en même temps sur l\'application WhatsApp du téléphone.</li>' +
-    '<li><strong>Créer un utilisateur système</strong> et générer un jeton d\'accès permanent.</li>' +
-    '<li><strong>Ajouter un moyen de paiement</strong> : Meta facture chaque message de prospection (environ 0,02 $ par message marketing en Afrique de l\'Ouest).</li>' +
-    '<li><strong>Faire approuver des modèles de message</strong> (templates). C\'est obligatoire pour écrire en premier à quelqu\'un : le texte libre n\'est autorisé que dans les 24 h qui suivent un message du contact.</li>' +
-    '<li><strong>Mettre en place un petit serveur</strong> (Vercel, Cloudflare Workers…) qui garde le jeton secret et envoie les messages. Un site GitHub Pages ne peut pas cacher un jeton : il ne doit jamais être saisi ici.</li>' +
-    '<li><strong>Brancher la plateforme</strong> sur ce serveur : les boutons « Envoyer » passeront alors par l\'API, avec les mêmes brouillons et la même file d\'attente.</li>' +
-    '</ol>' +
-    '<p class="api-note">Limites de départ : 250 contacts différents par 24 h pour un nouveau compte, puis la limite augmente avec la qualité des échanges. Chaque contact doit avoir accepté de recevoir vos messages (l\'appel préalable compte comme accord).</p>';
-
-  function fillApiSteps() { const el = $('#api-steps'); if (el) el.innerHTML = API_STEPS; }
 
   /* ---------- Import ---------- */
   function bindDropzone() {
@@ -718,128 +697,6 @@
     return d;
   }
 
-  /* ---------- Envoi groupé ---------- */
-  const Q = { ids: [], i: 0, win: null, timer: null, left: 0, paused: false, running: false, opened: 0, failed: 0, skipped: 0, startedAt: 0, blocked: false };
-
-  function bulkTargets() {
-    if (ui.selected.size) return S.drafts.filter((d) => ui.selected.has(d.id) && (d.status === 'en_attente' || d.status === 'ouvert'));
-    const base = ui.campaign === 'all' ? S.drafts : campaignDrafts(ui.campaign);
-    return base.filter((d) => d.status === 'en_attente');
-  }
-
-  function bulkConfirm() {
-    if (Q.running) { toast('Un envoi groupé est déjà en cours.', 'info'); return; }
-    const t = bulkTargets();
-    if (!t.length) { toast('Aucun message en attente à envoyer.', 'info'); return; }
-    const iv = S.settings.interval;
-    const scope = ui.selected.size ? 'la sélection' : (ui.campaign === 'all' ? 'toutes les campagnes' : '« ' + (getCampaign(ui.campaign) || {}).name + ' »');
-    openModal(
-      '<div class="modal-head"><h2 id="modal-title">Envoyer tous les messages</h2><button class="icon-btn" data-action="close-modal" aria-label="Fermer">' + icon('close') + '</button></div>' +
-      '<div class="modal-body">' +
-      '<div class="recap"><div><b>' + fmtNum(t.length) + '</b><span>' + (t.length > 1 ? 'messages' : 'message') + '</span></div><div><b>' + iv + ' s</b><span>entre chaque</span></div><div><b>' + fmtDuration(Math.max(0, (t.length - 1) * iv)) + '</b><span>durée estimée</span></div></div>' +
-      '<p>Envoi pour ' + esc(scope) + '. Une fenêtre WhatsApp va s\'ouvrir, puis chaque message s\'y chargera l\'un après l\'autre, toutes les ' + iv + ' secondes. <b>Appuyez sur « Envoyer » dans WhatsApp à chaque message.</b></p>' +
-      '<ul class="tips"><li>Gardez cette page ouverte pendant l\'envoi.</li><li>Vous pouvez mettre en pause, passer un message ou arrêter à tout moment.</li>' +
-      '<li>Si rien ne s\'ouvre, autorisez les fenêtres pop-up pour ce site.</li></ul></div>' +
-      '<div class="modal-foot"><span></span><div class="mf-right"><button class="btn btn-ghost" data-action="close-modal">Annuler</button>' +
-      '<button class="btn btn-wa" data-action="bulk-start">' + icon('whatsapp') + 'Lancer l\'envoi</button></div></div>', 'modal-confirm');
-  }
-
-  function bulkStart() {
-    const t = bulkTargets();
-    closeModal();
-    if (!t.length) return;
-    Object.assign(Q, { ids: t.map((d) => d.id), i: 0, win: null, left: 0, paused: false, running: true, opened: 0, failed: 0, skipped: 0, startedAt: Date.now(), blocked: false });
-    // Le premier message s'ouvre dans le geste de l'utilisateur, sinon le navigateur bloque la fenêtre.
-    processCurrent(true);
-    clearInterval(Q.timer);
-    Q.timer = setInterval(tick, 1000);
-    renderQueue();
-  }
-
-  function processCurrent(fromGesture) {
-    while (Q.i < Q.ids.length) {
-      const d = getDraft(Q.ids[Q.i]);
-      if (!d || !(d.status === 'en_attente' || d.status === 'ouvert')) { Q.i++; continue; }
-      const p = normPhone(d.phone, S.settings.defaultCountry);
-      if (!p.valid || !d.message.trim()) {
-        d.status = 'echec'; d.error = !p.valid ? 'Numéro invalide' : 'Message vide'; d.updatedAt = Date.now();
-        Q.failed++; Q.i++;
-        log('echec', 'Envoi impossible : ' + (d.name || d.phoneRaw || 'contact') + ' — ' + d.error + '.');
-        continue;
-      }
-      const url = waUrl(p.digits, d.message);
-      let ok = false;
-      try {
-        if (Q.win && !Q.win.closed) { Q.win.location.href = url; ok = true; }
-        else { Q.win = window.open(url, WIN_NAME); ok = !!Q.win; }
-      } catch (e) {
-        Q.win = window.open(url, WIN_NAME); ok = !!Q.win;
-      }
-      if (!ok) {
-        Q.paused = true; Q.blocked = true;
-        save(); refresh(); renderQueue();
-        toast('Autorisez les fenêtres pop-up pour ce site, puis cliquez sur « Reprendre ».', 'error');
-        return;
-      }
-      Q.blocked = false;
-      markOpened(d);
-      d.error = null;
-      Q.opened++; Q.i++;
-      Q.left = S.settings.interval;
-      save(); refresh(); renderQueue();
-      return;
-    }
-    finishQueue();
-  }
-
-  function tick() {
-    if (!Q.running || Q.paused) return;
-    if (Q.left > 0) Q.left--;
-    if (Q.left <= 0) processCurrent(false);
-    else renderQueue();
-  }
-
-  function finishQueue(stopped) {
-    clearInterval(Q.timer);
-    if (!Q.running) return;
-    Q.running = false;
-    const remaining = Q.ids.slice(Q.i).filter((id) => { const d = getDraft(id); return d && d.status === 'en_attente'; }).length;
-    const txt = (stopped ? 'Envoi groupé arrêté' : 'Envoi groupé terminé') + ' : ' + plural(Q.opened, 'message ouvert', 'messages ouverts') +
-      (Q.failed ? ', ' + plural(Q.failed, 'échec', 'échecs') : '') + (Q.skipped ? ', ' + plural(Q.skipped, 'passé', 'passés') : '') +
-      (stopped && remaining ? ', ' + remaining + ' encore en attente' : '') + '.';
-    log('groupe', txt);
-    save();
-    $('#queue-panel').hidden = true;
-    document.body.classList.remove('has-queue');
-    refresh();
-    toast(txt, stopped ? 'info' : 'success');
-  }
-
-  function renderQueue() {
-    const panel = $('#queue-panel');
-    if (!Q.running) { panel.hidden = true; document.body.classList.remove('has-queue'); return; }
-    panel.hidden = false;
-    document.body.classList.add('has-queue');
-    const total = Q.ids.length;
-    const done = Math.min(Q.i, total);
-    const pct = total ? Math.round((done / total) * 100) : 0;
-    const next = Q.i < total ? getDraft(Q.ids[Q.i]) : null;
-    const nextLabel = next ? esc(next.name || fmtPhone(next.phone)) : '—';
-    let line;
-    if (Q.blocked) line = '<span class="q-warn">' + icon('alert') + 'Fenêtre bloquée : autorisez les pop-up puis reprenez.</span>';
-    else if (Q.paused) line = 'En pause · suivant : <b>' + nextLabel + '</b>';
-    else if (next) line = 'Suivant dans <b class="q-count">' + Q.left + ' s</b> : <b>' + nextLabel + '</b>';
-    else line = 'Dernier message ouvert.';
-    panel.innerHTML =
-      '<div class="q-top"><div class="q-title">' + icon('whatsapp') + '<b>Envoi groupé</b><span class="q-num">' + done + ' / ' + total + '</span></div>' +
-      '<div class="q-btns">' +
-      (Q.paused ? '<button class="icon-btn" data-action="q-resume" aria-label="Reprendre">' + icon('play') + '</button>' : '<button class="icon-btn" data-action="q-pause" aria-label="Pause">' + icon('pause') + '</button>') +
-      '<button class="icon-btn" data-action="q-skip" aria-label="Passer le suivant"' + (next ? '' : ' disabled') + '>' + icon('skip') + '</button>' +
-      '<button class="icon-btn danger" data-action="q-stop" aria-label="Arrêter">' + icon('stop') + '</button></div></div>' +
-      '<div class="progress"><span style="width:' + pct + '%"></span></div>' +
-      '<p class="q-line">' + line + '</p>';
-  }
-
   /* ---------- Modales et notifications ---------- */
   let lastFocus = null;
   function openModal(html, cls) {
@@ -899,7 +756,6 @@
   }
 
   function showLock() {
-    if (Q.running) { Q.paused = true; renderQueue(); }
     closeModal();
     let el = $('#lock');
     if (!el) { el = document.createElement('div'); el.id = 'lock'; document.body.appendChild(el); }
@@ -990,16 +846,6 @@
     'overlay': (el, ev) => { if (ev.target === el) dismissModal(); },
     'dlg-ok': () => { const inp = $('#dlg-input'); dialog.resolve && dialog.resolve(inp ? inp.value : true); },
     'dlg-cancel': () => dialog.resolve && dialog.resolve(null),
-    'bulk-confirm': bulkConfirm,
-    'bulk-start': bulkStart,
-    'q-pause': () => { Q.paused = true; renderQueue(); },
-    'q-resume': () => {
-      Q.paused = false;
-      if (Q.blocked || Q.left <= 0) processCurrent(true); // geste utilisateur : la fenêtre peut s'ouvrir
-      renderQueue();
-    },
-    'q-skip': () => { if (Q.i < Q.ids.length) { Q.i++; Q.skipped++; if (Q.i >= Q.ids.length) finishQueue(); else renderQueue(); } },
-    'q-stop': () => finishQueue(true),
     'camp-export': (el) => {
       const c = getCampaign(el.dataset.id); if (!c) return;
       const q = (v) => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
@@ -1029,12 +875,10 @@
       S.history = []; save(); refresh();
     },
     'save-settings': () => {
-      const iv = parseInt($('#set-interval').value, 10);
       const cc = ($('#set-cc').value || '').replace(/\D/g, '');
-      if (!(iv >= 10 && iv <= 300)) { toast('Choisissez un intervalle entre 10 et 300 secondes.', 'error'); return; }
       if (!/^\d{1,4}$/.test(cc)) { toast('Indicatif pays invalide.', 'error'); return; }
-      S.settings.interval = iv; S.settings.autoConfirm = $('#set-auto').checked; S.settings.defaultCountry = cc;
-      log('systeme', 'Paramètres mis à jour (intervalle ' + iv + ' s).');
+      S.settings.autoConfirm = $('#set-auto').checked; S.settings.defaultCountry = cc;
+      log('systeme', 'Paramètres mis à jour.');
       save(); refresh(); toast('Paramètres enregistrés.', 'success');
     },
     'test-send': async () => {
@@ -1135,8 +979,7 @@
   });
 
   window.addEventListener('hashchange', () => { closeModal(); render(); $('#app').focus({ preventScroll: true }); window.scrollTo(0, 0); });
-  window.addEventListener('beforeunload', (ev) => { if (Q.running) { ev.preventDefault(); ev.returnValue = ''; } });
-  window.addEventListener('storage', (ev) => { if (ev.key === KEY && !Q.running) { S = load(); refresh(); } });
+    window.addEventListener('storage', (ev) => { if (ev.key === KEY) { S = load(); refresh(); } });
 
   render();
   if (S.settings.pinHash && window.crypto && crypto.subtle) showLock();
