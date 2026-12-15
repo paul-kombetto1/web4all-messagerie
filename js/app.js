@@ -1,6 +1,8 @@
 /* Web4All — Messagerie (DeafSync)
    Application statique : import CSV -> brouillons -> envoi via lien officiel WhatsApp (wa.me).
-   Les données restent dans le navigateur (localStorage). */
+   Sans synchronisation, les données restent dans ce navigateur (localStorage).
+   Avec la synchronisation, elles sont aussi enregistrées dans votre Google Sheet
+   (script Google Apps Script : apps-script/Code.gs). */
 (() => {
   'use strict';
 
@@ -22,28 +24,98 @@
 
   let S = load();
 
+  // deleted : { id: date de suppression } pour propager les suppressions aux autres appareils.
   function emptyState() {
-    return { campaigns: [], drafts: [], history: [], settings: { ...DEFAULT_SETTINGS } };
+    return { campaigns: [], drafts: [], history: [], deleted: {}, settings: { ...DEFAULT_SETTINGS } };
   }
+  function isObj(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
   function load() {
     try {
       const raw = JSON.parse(localStorage.getItem(KEY));
       if (raw && Array.isArray(raw.drafts)) {
         return {
-          campaigns: raw.campaigns || [], drafts: raw.drafts, history: raw.history || [],
+          campaigns: (raw.campaigns || []).map((c) => (c.updatedAt ? c : { ...c, updatedAt: c.createdAt || 0 })),
+          drafts: raw.drafts, history: raw.history || [],
+          deleted: isObj(raw.deleted) ? raw.deleted : {}, // ancien format : pas de deleted
           settings: { ...DEFAULT_SETTINGS, ...(raw.settings || {}) }
         };
       }
     } catch (e) { /* données illisibles : on repart à zéro */ }
     return emptyState();
   }
-  function save() {
+  // fromSync = true : enregistrement après une synchronisation, sans relancer d'envoi.
+  function save(fromSync) {
     try { localStorage.setItem(KEY, JSON.stringify(S)); }
     catch (e) { toast('Stockage du navigateur plein : exportez une sauvegarde puis supprimez d\'anciennes campagnes.', 'error'); }
+    if (fromSync !== true) schedulePush();
   }
   function log(type, text) {
     S.history.unshift({ id: uid(), at: Date.now(), type, text });
     if (S.history.length > 2000) S.history.length = 2000;
+  }
+  // Marque des éléments comme supprimés (campagnes, brouillons, entrées d'historique).
+  function markDeleted(ids) {
+    const now = Date.now();
+    ids.forEach((id) => { S.deleted[id] = now; });
+  }
+
+  /* ---------- Fusion de deux états ----------
+     Copie identique dans apps-script/Code.gs et test/merge-test.html : à modifier partout à la fois. */
+  function mergeStates(a, b) {
+    const DAY = 86400000;
+    const now = Date.now();
+    const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+    const list = (v) => (Array.isArray(v) ? v : []);
+    const stamp = (x) => Number(x.updatedAt || x.createdAt) || 0;
+    a = a || {};
+    b = b || {};
+    // Suppressions : pour chaque id, la date la plus récente.
+    const deleted = {};
+    [a.deleted, b.deleted].forEach((src) => {
+      if (!src || typeof src !== 'object') return;
+      Object.keys(src).forEach((id) => {
+        const t = Number(src[id]) || 0;
+        if (!has(deleted, id) || t > deleted[id]) deleted[id] = t;
+      });
+    });
+    // Union par id : la version la plus récente gagne, celle de b en cas d'égalité.
+    // L'ordre est celui de a, puis les nouveaux éléments de b.
+    const unite = (la, lb) => {
+      const out = [];
+      const pos = Object.create(null);
+      [list(la), list(lb)].forEach((items, side) => {
+        items.forEach((x) => {
+          if (!x || x.id == null) return;
+          if (!has(pos, x.id)) { pos[x.id] = out.length; out.push(x); return; }
+          const cur = out[pos[x.id]];
+          if (stamp(x) > stamp(cur) || (side === 1 && stamp(x) === stamp(cur))) out[pos[x.id]] = x;
+        });
+      });
+      return out;
+    };
+    const alive = (x) => !(has(deleted, x.id) && deleted[x.id] >= stamp(x));
+    const campaigns = unite(a.campaigns, b.campaigns).filter(alive)
+      .sort((x, y) => (Number(x.createdAt) || 0) - (Number(y.createdAt) || 0));
+    const liveCamp = Object.create(null);
+    campaigns.forEach((c) => { liveCamp[c.id] = true; });
+    const drafts = unite(a.drafts, b.drafts)
+      .filter((d) => alive(d) && !(has(deleted, d.campaignId) && !liveCamp[d.campaignId]));
+    // Historique : union par id, du plus récent au plus ancien, 2000 entrées au plus.
+    const seen = Object.create(null);
+    const history = list(a.history).concat(list(b.history))
+      .filter((h) => {
+        if (!h || h.id == null || seen[h.id] || has(deleted, h.id)) return false;
+        seen[h.id] = true;
+        return true;
+      })
+      .sort((x, y) => (Number(y.at) || 0) - (Number(x.at) || 0))
+      .slice(0, 2000);
+    // On oublie les suppressions de plus de 90 jours.
+    const kept = {};
+    Object.keys(deleted).forEach((id) => {
+      if (now - deleted[id] < 90 * DAY) kept[id] = deleted[id];
+    });
+    return { campaigns, drafts, history, deleted: kept };
   }
 
   /* ---------- Outils ---------- */
@@ -222,6 +294,7 @@
     clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
     users: '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8"/>',
     undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/>',
+    sync: '<path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"/><path d="M21 3v5h-5M3 21v-5h5"/>',
     whatsapp: '<path d="M20.5 3.5A11.8 11.8 0 0 0 1.9 17.8L.3 23.7l6-1.6A11.8 11.8 0 0 0 20.5 3.5zM12.1 21.6a9.8 9.8 0 0 1-5-1.4l-.4-.2-3.6.9 1-3.5-.2-.4a9.8 9.8 0 1 1 8.2 4.6zm5.4-7.3c-.3-.2-1.8-.9-2-1s-.5-.1-.7.1-.8 1-1 1.2-.4.2-.7.1a8 8 0 0 1-4-3.5c-.3-.5.3-.5.9-1.6.1-.2 0-.4 0-.5l-.9-2.2c-.2-.6-.5-.5-.7-.5h-.6a1.1 1.1 0 0 0-.8.4 3.4 3.4 0 0 0-1 2.5 5.9 5.9 0 0 0 1.2 3.1 13.5 13.5 0 0 0 5.2 4.6c1.9.8 2.7.9 3.6.8a3.1 3.1 0 0 0 2-1.4 2.5 2.5 0 0 0 .2-1.4c-.1-.1-.3-.2-.7-.4z"/>'
   };
   const icon = (name, cls = '') => name === 'whatsapp'
@@ -256,12 +329,12 @@
         icon(n.icon) + '<span>' + n.label + '</span>' +
         (n.id === 'brouillons' && pendingCount ? '<em class="count">' + fmtNum(pendingCount) + '</em>' : '') + '</a>').join('') +
       '</nav>' +
-      '<div class="side-foot">' +
+      '<div class="side-foot">' + syncIndicator() +
       (S.settings.pinHash ? '<button class="side-link" data-action="lock">' + icon('lock') + '<span>Verrouiller</span></button>' : '') +
       '<p class="side-note">Une initiative <strong>DeafSync</strong></p></div>';
 
     const cur = NAV.find((n) => n.id === active);
-    $('#topbar').innerHTML = '<div class="brand">' + LOGO + '</div><span class="top-title">' + esc(cur.label) + '</span>';
+    $('#topbar').innerHTML = '<div class="brand">' + LOGO + '</div><div class="top-meta"><span class="top-title">' + esc(cur.label) + '</span>' + syncIndicator() + '</div>';
 
     const mobile = ['dashboard', 'nouvelle', 'brouillons', 'campagnes'];
     $('#bottomnav').innerHTML = mobile.map((id) => {
@@ -525,6 +598,8 @@
     const pinOk = !!(window.crypto && crypto.subtle);
     return pageHead('Paramètres', 'Réglez l\'envoi et protégez l\'accès.') +
       '<div class="settings">' +
+      syncPanel() +
+
       '<section class="panel"><h2>Envoi</h2>' +
       '<label class="switch"><input id="set-auto" type="checkbox"' + (s.autoConfirm ? ' checked' : '') + '><span class="sw"></span><span>Considérer un message comme envoyé dès son ouverture dans WhatsApp</span></label>' +
       '<p class="hint">Désactivé, le message reste « Ouvert dans WhatsApp » jusqu\'à ce que vous le marquiez envoyé.</p>' +
@@ -541,14 +616,30 @@
         ? '<p>Un code PIN protège l\'accès sur cet appareil.</p><div class="row-actions left"><button class="btn btn-ghost" data-action="pin-set">Changer le code</button><button class="btn btn-danger-ghost" data-action="pin-remove">Retirer le code</button><button class="btn btn-dark" data-action="lock">' + icon('lock') + 'Verrouiller maintenant</button></div>'
         : '<p>Ajoutez un code PIN pour protéger l\'accès sur cet appareil.</p><button class="btn btn-dark" data-action="pin-set">' + icon('lock') + 'Définir un code PIN</button>')
         : '<p class="muted">Le verrouillage par code demande une connexion sécurisée (https).</p>') +
-      '<p class="hint">Protège l\'accès sur cet appareil. Les données restent dans ce navigateur : elles ne sont envoyées à aucun serveur.</p></section>' +
+      '<p class="hint">Protège l\'accès sur cet appareil. Sans synchronisation, les données restent dans ce navigateur. Avec la synchronisation, elles sont aussi enregistrées dans votre Google Sheet.</p></section>' +
 
       '<section class="panel"><h2>Données</h2>' +
-      '<p class="muted">' + plural(S.campaigns.length, 'campagne', 'campagnes') + ' · ' + plural(S.drafts.length, 'brouillon', 'brouillons') + '. Faites une sauvegarde régulière : vider le navigateur efface les données.</p>' +
+      '<p class="muted">' + plural(S.campaigns.length, 'campagne', 'campagnes') + ' · ' + plural(S.drafts.length, 'brouillon', 'brouillons') + '. ' +
+      (syncOn() ? 'Elles sont aussi enregistrées dans votre Google Sheet ; une sauvegarde reste utile.' : 'Faites une sauvegarde régulière : vider le navigateur efface les données.') + '</p>' +
       '<div class="row-actions left"><button class="btn btn-ghost" data-action="backup">' + icon('download') + 'Exporter une sauvegarde</button>' +
       '<button class="btn btn-ghost" data-action="restore">' + icon('upload') + 'Restaurer une sauvegarde</button>' +
       '<button class="btn btn-danger-ghost" data-action="wipe">' + icon('trash') + 'Tout effacer</button></div></section>' +
       '</div>';
+  }
+
+  function syncPanel() {
+    const c = sync.cfg, on = syncOn();
+    return '<section class="panel"><h2>Synchronisation</h2>' +
+      '<p class="muted">Retrouvez vos campagnes et votre historique sur tous vos appareils. Les données sont enregistrées dans votre propre Google Sheet.</p>' +
+      syncStatusLine() +
+      '<div class="field"><label for="sync-url">Adresse du script Google</label><input id="sync-url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://script.google.com/macros/s/…/exec" value="' + esc(c.url) + '"' + (on ? ' disabled' : '') + '></div>' +
+      '<div class="field"><label for="sync-code">Code d\'accès</label><input id="sync-code" type="password" autocomplete="off" value="' + esc(c.code) + '"' + (on ? ' disabled' : '') + '>' +
+      (on ? '' : '<p class="hint">Le code du script est ici : <a href="https://github.com/paul-kombetto1/web4all-messagerie/blob/main/apps-script/Code.gs" target="_blank" rel="noopener">Code.gs</a>. Collez-le dans Extensions &gt; Apps Script de votre Google Sheet.</p>') + '</div>' +
+      (on
+        ? '<div class="row-actions left"><button class="btn btn-primary" data-action="sync-now">' + icon('sync') + 'Synchroniser maintenant</button>' +
+          '<button class="btn btn-danger-ghost" data-action="sync-disconnect">Déconnecter cet appareil</button></div>'
+        : '<button class="btn btn-primary" data-action="sync-connect">' + icon('sync') + 'Connecter cet appareil</button>') +
+      '</section>';
   }
 
   /* ---------- Import ---------- */
@@ -583,7 +674,7 @@
     if (!p) return;
     const name = ($('#camp-name').value || '').trim() || 'Campagne du ' + fmtDate(Date.now());
     const now = Date.now();
-    const camp = { id: uid(), name, createdAt: now, fileName: p.fileName || '' };
+    const camp = { id: uid(), name, createdAt: now, updatedAt: now, fileName: p.fileName || '' };
     S.campaigns.push(camp);
     const mk = (d, status, error) => ({ id: uid(), campaignId: camp.id, phone: d.phone, phoneRaw: d.phoneRaw, name: d.name, message: d.message, status, error: error || null, updatedAt: now, sentAt: null });
     p.ready.forEach((d) => S.drafts.push(mk(d, 'en_attente')));
@@ -616,8 +707,14 @@
     log('envoi', 'Message ' + (d.status === 'envoye' ? 'envoyé' : 'ouvert dans WhatsApp') + ' : ' + (d.name ? d.name + ' (' + fmtPhone(d.phone) + ')' : fmtPhone(d.phone)) + '.');
     save();
     refreshKeepModal();
+    // L'annulation retrouve le brouillon par son id : une synchronisation a pu remplacer l'objet entre-temps.
     toast(d.status === 'envoye' ? 'Marqué comme envoyé.' : 'Ouvert dans WhatsApp.', 'success', {
-      label: 'Annuler', fn: () => { d.status = prev.status; d.sentAt = prev.sentAt; save(); refreshKeepModal(); }
+      label: 'Annuler', fn: () => {
+        const x = getDraft(id);
+        if (!x) return;
+        x.status = prev.status; x.sentAt = prev.sentAt; x.updatedAt = Date.now();
+        save(); refreshKeepModal();
+      }
     });
   }
 
@@ -679,6 +776,8 @@
     const name = $('#d-name').value.trim();
     const status = $('#d-status').value;
     const changed = p.digits !== d.phone || msg !== d.message || name !== d.name || status !== d.status;
+    const snap = () => JSON.stringify([d.phone, d.message, d.name, d.status, d.sentAt, d.error, p.valid ? '' : d.phoneRaw]);
+    const before = snap();
     d.phoneRaw = $('#d-phone').value.trim();
     d.phone = p.digits;
     d.message = msg;
@@ -690,9 +789,13 @@
     if (d.status === 'echec' && p.valid && msg.trim() && changed) { d.status = 'en_attente'; }
     d.error = !p.valid ? 'Numéro invalide' : (!msg.trim() ? 'Message vide' : null);
     if (d.error && d.status === 'en_attente') d.status = 'echec';
-    d.updatedAt = Date.now();
-    if (changed) log('modif', 'Brouillon modifié : ' + (d.name || fmtPhone(d.phone)) + '.');
-    save();
+    // La date de modification ne change que si le brouillon a vraiment changé (évite d'écraser
+    // une modification faite sur un autre appareil en parcourant simplement les brouillons).
+    if (snap() !== before) {
+      d.updatedAt = Date.now();
+      if (changed) log('modif', 'Brouillon modifié : ' + (d.name || fmtPhone(d.phone)) + '.');
+      save();
+    }
     if (!silent) toast('Brouillon enregistré.', 'success');
     return d;
   }
@@ -804,6 +907,217 @@
     toast('Code PIN retiré.', 'success');
   }
 
+  /* ---------- Synchronisation (Google Sheet via Google Apps Script) ----------
+     Configuration propre à cet appareil, jamais incluse dans S ni dans les sauvegardes. */
+  const SYNC_KEY = 'web4all.sync';
+  const SYNC_EVERY = 60000;
+  const sync = { cfg: loadSyncCfg(), state: 'idle', busy: false, again: null, timer: null, blocked: false, lastError: '' };
+
+  function loadSyncCfg() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(SYNC_KEY));
+      if (isObj(raw)) return { url: String(raw.url || ''), code: String(raw.code || ''), lastSync: Number(raw.lastSync) || 0 };
+    } catch (e) { /* configuration illisible : synchronisation désactivée */ }
+    return { url: '', code: '', lastSync: 0 };
+  }
+  function saveSyncCfg() {
+    try { localStorage.setItem(SYNC_KEY, JSON.stringify(sync.cfg)); } catch (e) { /* stockage plein : la configuration reste en mémoire */ }
+  }
+  const syncOn = () => !!(sync.cfg.url && sync.cfg.code);
+  // Seules ces données sont partagées : les réglages (code PIN, etc.) restent propres à chaque appareil.
+  const sharedState = () => ({ campaigns: S.campaigns, drafts: S.drafts, history: S.history, deleted: S.deleted });
+  // Empreinte du contenu (identifiants et dates de modification), indépendante de l'ordre.
+  const syncSig = (st) => {
+    const ids = (l, f) => (Array.isArray(l) ? l : []).filter((x) => x && x.id != null).map(f).sort();
+    const ver = (x) => x.id + ':' + (x.updatedAt || x.createdAt || 0);
+    return JSON.stringify([ids(st.campaigns, ver), ids(st.drafts, ver), ids(st.history, (h) => String(h.id))]);
+  };
+  const fmtClock = (t) => {
+    const d = new Date(t);
+    const hm = d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+    return d.toDateString() === new Date().toDateString() ? hm : d.toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' });
+  };
+  const syncWhen = (t) => {
+    const d = new Date(t);
+    const hm = d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+    return d.toDateString() === new Date().toDateString() ? 'à ' + hm : 'le ' + d.toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' }) + ' à ' + hm;
+  };
+
+  // Petit indicateur de la barre du haut (et du menu latéral sur ordinateur).
+  function syncIndicator() {
+    if (!syncOn()) return '';
+    const last = sync.cfg.lastSync;
+    const labels = { busy: 'Synchronisation…', offline: 'Hors ligne', error: 'Erreur de synchronisation', code: 'Code d\'accès refusé' };
+    const st = labels[sync.state] ? sync.state : (last ? 'ok' : 'busy');
+    const text = labels[st] || 'Synchronisé · ' + fmtClock(last);
+    return '<span class="sync-ind sync-' + st + '" data-sync-ind title="' + esc(text) + '"><i class="sync-dot"></i><span>' + esc(text) + '</span></span>';
+  }
+
+  function syncStatusLine() {
+    let cls = 'off', title = 'Pas encore connecté', sub = 'Collez l\'adresse du script et votre code d\'accès, puis connectez cet appareil.';
+    if (syncOn()) {
+      cls = '';
+      title = 'Connecté' + (sync.cfg.lastSync ? ' · dernière synchronisation ' + syncWhen(sync.cfg.lastSync) : '');
+      sub = 'Vos modifications sont envoyées automatiquement.';
+      if (sync.state === 'busy') sub = 'Synchronisation en cours…';
+      if (sync.state === 'offline') { cls = 'off'; sub = 'Hors ligne : vos modifications seront envoyées au retour de la connexion.'; }
+      if (sync.state === 'error') { cls = 'bad'; sub = 'Erreur de synchronisation' + (sync.lastError ? ' : ' + sync.lastError : '') + '. Nouvel essai automatique.'; }
+      if (sync.state === 'code') { cls = 'bad'; title = 'Code d\'accès refusé'; sub = 'Le code ne correspond pas à celui du script. Déconnectez cet appareil puis reconnectez-le avec le bon code.'; }
+    }
+    return '<div class="status-line' + (cls ? ' ' + cls : '') + '" id="sync-status"><span class="pulse"></span><div><b>' + esc(title) + '</b><p class="muted small">' + esc(sub) + '</p></div></div>';
+  }
+
+  function setSyncState(st) {
+    sync.state = st;
+    $$('[data-sync-ind]').forEach((el) => { el.outerHTML = syncIndicator(); });
+    const line = $('#sync-status');
+    if (line) line.outerHTML = syncStatusLine();
+  }
+
+  // Requête vers le script. text/plain évite la requête préalable CORS ; fetch suit la redirection d'Apps Script.
+  async function syncRequest(action, cfg) {
+    const c = cfg || sync.cfg;
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 25000) : null;
+    let res;
+    try {
+      res = await fetch(c.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ code: c.code, action, state: action === 'push' ? sharedState() : undefined }),
+        signal: ctrl ? ctrl.signal : undefined,
+        redirect: 'follow'
+      });
+    } catch (e) {
+      clearTimeout(timer);
+      return { ok: false, error: 'network' };
+    }
+    try {
+      const j = await res.json();
+      if (j && j.ok && isObj(j.state)) return { ok: true, state: j.state };
+      if (j && j.error === 'code') return { ok: false, error: 'code' };
+      return { ok: false, error: 'server', message: String((j && j.error) || 'réponse inattendue') };
+    } catch (e) {
+      return e && e.name === 'AbortError' ? { ok: false, error: 'network' } : { ok: false, error: 'server', message: 'réponse inattendue' };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Fusionne l'état du serveur avec l'état local ACTUEL (une modification faite pendant la requête est gardée).
+  // Renvoie true si l'appareil a des données que le serveur n'a pas encore.
+  function applyRemote(remote) {
+    const local = sharedState();
+    const merged = mergeStates(local, remote);
+    const sig = syncSig(merged);
+    if (sig !== syncSig(local)) {
+      S = { campaigns: merged.campaigns, drafts: merged.drafts, history: merged.history, deleted: merged.deleted, settings: S.settings };
+      save(true);
+      refreshAfterSync();
+    }
+    return sig !== syncSig(remote);
+  }
+
+  // Rafraîchit l'affichage sans fermer la modale ni effacer une saisie en cours.
+  function refreshAfterSync() {
+    ui.selected.forEach((id) => { if (!getDraft(id)) ui.selected.delete(id); });
+    const r = route().id;
+    const a = document.activeElement;
+    const typing = !!a && $('#app').contains(a) && (a.tagName === 'TEXTAREA' || (a.tagName === 'INPUT' && !/^(checkbox|radio|button|submit|file)$/.test(a.type)));
+    if (r === 'nouvelle' || (r === 'parametres' && typing)) { renderChrome(r); return; }
+    if ($('#modal-root').firstChild) { const y = window.scrollY; render(); window.scrollTo(0, y); return; }
+    refresh();
+  }
+
+  // Envoi différé de 2 s après chaque enregistrement.
+  function schedulePush() {
+    if (!syncOn() || sync.blocked) return;
+    clearTimeout(sync.timer);
+    sync.timer = setTimeout(() => syncRun('push'), 2000);
+  }
+
+  // Une seule requête à la fois ; ce qui arrive pendant une requête est rejoué ensuite.
+  async function syncRun(action) {
+    if (!syncOn() || sync.blocked) return 'off';
+    if (sync.busy) { if (action === 'push' || !sync.again) sync.again = action; return 'busy'; }
+    if (action === 'push') clearTimeout(sync.timer);
+    if (navigator.onLine === false) { setSyncState('offline'); return 'offline'; }
+    const url = sync.cfg.url;
+    sync.busy = true;
+    sync.again = null;
+    setSyncState('busy');
+    const res = await syncRequest(action);
+    sync.busy = false;
+    if (!syncOn() || sync.cfg.url !== url) { setSyncState('idle'); return 'off'; } // déconnecté entre-temps
+    let result;
+    if (res.ok) {
+      const needPush = applyRemote(res.state);
+      sync.cfg.lastSync = Date.now();
+      saveSyncCfg();
+      result = 'ok';
+      if (action === 'pull' && needPush && !sync.again) sync.again = 'push';
+    } else if (res.error === 'code') {
+      sync.blocked = true; // on arrête les tentatives
+      sync.again = null;
+      result = 'code';
+    } else {
+      sync.lastError = res.message || '';
+      result = res.error === 'network' ? 'offline' : 'error';
+    }
+    setSyncState(result);
+    if (sync.again && !sync.blocked) { const next = sync.again; sync.again = null; syncRun(next); }
+    return result;
+  }
+
+  async function connectSync(btn) {
+    const url = ($('#sync-url').value || '').trim();
+    const code = ($('#sync-code').value || '').trim();
+    if (!/^https:\/\/\S+\/exec$/.test(url)) { toast('Adresse invalide : elle doit commencer par https:// et se terminer par /exec.', 'error'); return; }
+    if (!code) { toast('Saisissez le code d\'accès.', 'error'); return; }
+    if (btn) btn.disabled = true;
+    const res = await syncRequest('pull', { url, code });
+    if (btn) btn.disabled = false;
+    if (!res.ok) {
+      if (res.error === 'code') toast('Code d\'accès refusé.', 'error');
+      else if (res.error === 'network') toast('Impossible de joindre le script. Vérifiez l\'adresse.', 'error');
+      else toast('Le script a répondu par une erreur : ' + res.message + '. Vérifiez l\'adresse et le déploiement.', 'error');
+      return;
+    }
+    sync.cfg = { url, code, lastSync: Date.now() };
+    sync.blocked = false;
+    sync.again = null;
+    sync.state = 'ok';
+    saveSyncCfg();
+    applyRemote(res.state); // aucune perte : union des données locales et de celles du Google Sheet
+    log('systeme', 'Synchronisation activée sur cet appareil.');
+    save(true);
+    refresh();
+    syncRun('push');
+    toast('Appareil connecté : vos données sont synchronisées.', 'success');
+  }
+
+  async function syncNow() {
+    sync.blocked = false; // permet de réessayer après un code refusé
+    const r = await syncRun('push');
+    if (r === 'ok') toast('Synchronisation terminée.', 'success');
+    else if (r === 'busy') toast('Synchronisation déjà en cours.', 'info');
+    else if (r === 'offline') toast('Hors ligne : impossible de joindre le script.', 'error');
+    else if (r === 'code') toast('Code d\'accès refusé.', 'error');
+    else if (r === 'error') toast('Erreur de synchronisation' + (sync.lastError ? ' : ' + sync.lastError : '') + '.', 'error');
+  }
+
+  async function disconnectSync() {
+    if (!await confirmBox('Déconnecter cet appareil ?', 'La synchronisation s\'arrête sur cet appareil. Les données restent sur cet appareil et dans votre Google Sheet.', 'Déconnecter')) return;
+    clearTimeout(sync.timer);
+    sync.cfg = { url: '', code: '', lastSync: 0 };
+    sync.blocked = false;
+    sync.again = null;
+    sync.state = 'idle';
+    saveSyncCfg();
+    refresh();
+    toast('Appareil déconnecté.', 'success');
+  }
+
   /* ---------- Actions ---------- */
   const actions = {
     'sample': () => download('exemple-web4all.csv', SAMPLE_CSV, 'text/csv;charset=utf-8'),
@@ -825,6 +1139,7 @@
     'sel-delete': async () => {
       const n = ui.selected.size;
       if (!await confirmBox('Supprimer ' + plural(n, 'brouillon', 'brouillons') + ' ?', 'Cette action est définitive.', 'Supprimer', true)) return;
+      markDeleted(S.drafts.filter((d) => ui.selected.has(d.id)).map((d) => d.id));
       S.drafts = S.drafts.filter((d) => !ui.selected.has(d.id));
       log('suppression', plural(n, 'brouillon supprimé', 'brouillons supprimés') + '.');
       ui.selected.clear(); save(); refresh(); toast(plural(n, 'brouillon supprimé', 'brouillons supprimés') + '.', 'success');
@@ -837,7 +1152,9 @@
     'draft-send': () => { const d = saveDraftFromModal(true); if (d) sendOne(d.id); },
     'draft-delete': async () => {
       const id = ui.modalDraft; const d = getDraft(id);
+      if (!d) { dismissModal(); return; }
       if (!await confirmBox('Supprimer ce brouillon ?', esc(d.name || fmtPhone(d.phone)) + ' sera retiré de la campagne.', 'Supprimer', true)) { openDraft(id, true); return; }
+      markDeleted([id]);
       S.drafts = S.drafts.filter((x) => x.id !== id); ui.selected.delete(id);
       log('suppression', 'Brouillon supprimé : ' + (d.name || fmtPhone(d.phone)) + '.');
       save(); refresh(); toast('Brouillon supprimé.', 'success');
@@ -853,16 +1170,20 @@
       download(c.name.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-') + '.csv', '﻿' + ['Numéro', 'Nom', 'Message', 'Statut', 'Date d\'envoi'].map(q).join(';') + '\n' + rows.join('\n'), 'text/csv;charset=utf-8');
     },
     'camp-rename': async (el) => {
-      const c = getCampaign(el.dataset.id); if (!c) return;
-      const v = await dialog({ title: 'Renommer la campagne', input: { label: 'Nouveau nom', value: c.name, attrs: 'maxlength="80"' }, okLabel: 'Renommer' });
+      const id = el.dataset.id; const c0 = getCampaign(id); if (!c0) return;
+      const v = await dialog({ title: 'Renommer la campagne', input: { label: 'Nouveau nom', value: c0.name, attrs: 'maxlength="80"' }, okLabel: 'Renommer' });
       if (v == null || !v.trim()) return;
+      // On relit la campagne : une synchronisation a pu la remplacer pendant la saisie.
+      const c = getCampaign(id); if (!c) { toast('Cette campagne n\'existe plus.', 'error'); return; }
+      if (v.trim() === c.name) return;
       log('modif', 'Campagne « ' + c.name + ' » renommée en « ' + v.trim() + ' ».');
-      c.name = v.trim(); save(); refresh();
+      c.name = v.trim(); c.updatedAt = Date.now(); save(); refresh();
     },
     'camp-delete': async (el) => {
       const c = getCampaign(el.dataset.id); if (!c) return;
       const n = campaignDrafts(c.id).length;
       if (!await confirmBox('Supprimer la campagne ?', '« ' + esc(c.name) + ' » et ses ' + plural(n, 'brouillon', 'brouillons') + ' seront supprimés définitivement.', 'Supprimer', true)) return;
+      markDeleted([c.id].concat(campaignDrafts(c.id).map((d) => d.id)));
       S.drafts = S.drafts.filter((d) => d.campaignId !== c.id);
       S.campaigns = S.campaigns.filter((x) => x.id !== c.id);
       if (ui.campaign === c.id) ui.campaign = 'all';
@@ -871,7 +1192,8 @@
     },
     'hist-filter': (el) => { ui.histType = el.dataset.v; refresh(); },
     'clear-history': async () => {
-      if (!await confirmBox('Vider l\'historique ?', 'Les brouillons et campagnes sont conservés.', 'Vider', true)) return;
+      if (!await confirmBox('Vider l\'historique ?', 'Les brouillons et campagnes sont conservés.' + (syncOn() ? ' L\'historique sera aussi vidé sur vos autres appareils synchronisés.' : ''), 'Vider', true)) return;
+      markDeleted(S.history.map((h) => h.id));
       S.history = []; save(); refresh();
     },
     'save-settings': () => {
@@ -899,11 +1221,21 @@
     },
     'restore': () => $('#file-json').click(),
     'wipe': async () => {
-      if (!await confirmBox('Tout effacer ?', 'Campagnes, brouillons, historique et paramètres seront supprimés de ce navigateur.', 'Continuer', true)) return;
+      const text = syncOn()
+        ? 'Campagnes, brouillons et historique seront supprimés de ce navigateur, <b>mais aussi de vos autres appareils synchronisés et de votre Google Sheet</b>. Les paramètres de ce navigateur seront réinitialisés.'
+        : 'Campagnes, brouillons, historique et paramètres seront supprimés de ce navigateur.';
+      if (!await confirmBox('Tout effacer ?', text, 'Continuer', true)) return;
       const v = await dialog({ title: 'Confirmation finale', text: 'Tapez <b>EFFACER</b> pour confirmer.', input: { label: 'Confirmation' }, okLabel: 'Tout effacer', danger: true });
       if (v == null || v.trim().toUpperCase() !== 'EFFACER') { toast('Rien n\'a été effacé.', 'info'); return; }
-      S = emptyState(); ui.selected.clear(); ui.campaign = 'all'; save(); refresh(); toast('Toutes les données ont été effacées.', 'success');
+      // Les suppressions sont mémorisées pour effacer aussi les données des autres appareils.
+      markDeleted(S.campaigns.concat(S.drafts, S.history).map((x) => x.id));
+      const deleted = S.deleted;
+      S = emptyState(); S.deleted = deleted;
+      ui.selected.clear(); ui.campaign = 'all'; save(); refresh(); toast('Toutes les données ont été effacées.', 'success');
     },
+    'sync-connect': (el) => connectSync(el),
+    'sync-now': () => syncNow(),
+    'sync-disconnect': () => disconnectSync(),
     'more-menu': moreMenu
   };
 
@@ -970,8 +1302,23 @@
       let data;
       try { const j = JSON.parse(fr.result); data = j.data || j; } catch (e) { data = null; }
       if (!data || !Array.isArray(data.drafts) || !Array.isArray(data.campaigns)) { toast('Ce fichier n\'est pas une sauvegarde Web4All.', 'error'); return; }
-      if (!await confirmBox('Restaurer cette sauvegarde ?', plural(data.campaigns.length, 'campagne', 'campagnes') + ' et ' + plural(data.drafts.length, 'brouillon', 'brouillons') + '. Les données actuelles seront remplacées.', 'Restaurer', true)) return;
-      S = { campaigns: data.campaigns, drafts: data.drafts, history: data.history || [], settings: { ...DEFAULT_SETTINGS, ...(data.settings || {}) } };
+      const on = syncOn();
+      if (!await confirmBox('Restaurer cette sauvegarde ?', plural(data.campaigns.length, 'campagne', 'campagnes') + ' et ' + plural(data.drafts.length, 'brouillon', 'brouillons') + '. Les données actuelles seront remplacées' + (on ? ', ici et sur vos appareils synchronisés.' : '.'), 'Restaurer', true)) return;
+      const restored = {
+        campaigns: data.campaigns, drafts: data.drafts, history: Array.isArray(data.history) ? data.history : [],
+        deleted: isObj(data.deleted) ? { ...data.deleted } : {}
+      };
+      if (on) {
+        // Avec la synchronisation, la sauvegarde doit l'emporter sur le Google Sheet : les éléments
+        // restaurés deviennent les plus récents et ceux qui n'y figurent pas sont supprimés.
+        const now = Date.now();
+        const keep = new Set(restored.campaigns.concat(restored.drafts).map((x) => x.id));
+        S.campaigns.concat(S.drafts).forEach((x) => { if (!keep.has(x.id)) restored.deleted[x.id] = now; });
+        keep.forEach((id) => { delete restored.deleted[id]; });
+        restored.campaigns = restored.campaigns.map((x) => ({ ...x, updatedAt: now }));
+        restored.drafts = restored.drafts.map((x) => ({ ...x, updatedAt: now }));
+      }
+      S = { ...restored, settings: { ...DEFAULT_SETTINGS, ...(data.settings || {}) } };
       log('systeme', 'Sauvegarde restaurée.');
       save(); ui.selected.clear(); ui.campaign = 'all'; refresh(); toast('Sauvegarde restaurée.', 'success');
     };
@@ -979,8 +1326,25 @@
   });
 
   window.addEventListener('hashchange', () => { closeModal(); render(); $('#app').focus({ preventScroll: true }); window.scrollTo(0, 0); });
-    window.addEventListener('storage', (ev) => { if (ev.key === KEY) { S = load(); refresh(); } });
+  window.addEventListener('storage', (ev) => {
+    if (ev.key === KEY) { S = load(); refresh(); }
+    if (ev.key === SYNC_KEY) {
+      // Configuration modifiée dans un autre onglet.
+      const was = syncOn();
+      sync.cfg = loadSyncCfg();
+      sync.blocked = false;
+      if (was !== syncOn()) refreshAfterSync(); else setSyncState(sync.state);
+    }
+  });
+
+  // Synchronisation : au retour sur l'onglet, au retour du réseau et toutes les 60 s tant que l'onglet est visible.
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncRun('pull'); });
+  window.addEventListener('online', () => syncRun('pull'));
+  window.addEventListener('offline', () => { if (syncOn() && !sync.blocked) setSyncState('offline'); });
+  setInterval(() => { if (document.visibilityState === 'visible') syncRun('pull'); }, SYNC_EVERY);
 
   render();
   if (S.settings.pinHash && window.crypto && crypto.subtle) showLock();
+  // Première récupération après l'affichage initial, sans le bloquer.
+  if (syncOn()) setTimeout(() => syncRun('pull'), 300);
 })();

@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Web4All — tests de mergeStates</title>
+  <style>
+    body { font: 14px/1.6 ui-monospace, Consolas, monospace; padding: 20px; color: #0f172a; }
+    .ok { color: #0b8a5f; }
+    .ko { color: #d9452a; font-weight: 700; }
+    .total { margin-top: 10px; font-weight: 700; }
+  </style>
+</head>
+<body>
+<script>
+(() => {
+  'use strict';
+
+  /* ---------- Fusion de deux états ----------
+     Copie identique dans apps-script/Code.gs et test/merge-test.html : à modifier partout à la fois. */
+  function mergeStates(a, b) {
+    const DAY = 86400000;
+    const now = Date.now();
+    const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+    const list = (v) => (Array.isArray(v) ? v : []);
+    const stamp = (x) => Number(x.updatedAt || x.createdAt) || 0;
+    a = a || {};
+    b = b || {};
+    // Suppressions : pour chaque id, la date la plus récente.
+    const deleted = {};
+    [a.deleted, b.deleted].forEach((src) => {
+      if (!src || typeof src !== 'object') return;
+      Object.keys(src).forEach((id) => {
+        const t = Number(src[id]) || 0;
+        if (!has(deleted, id) || t > deleted[id]) deleted[id] = t;
+      });
+    });
+    // Union par id : la version la plus récente gagne, celle de b en cas d'égalité.
+    // L'ordre est celui de a, puis les nouveaux éléments de b.
+    const unite = (la, lb) => {
+      const out = [];
+      const pos = Object.create(null);
+      [list(la), list(lb)].forEach((items, side) => {
+        items.forEach((x) => {
+          if (!x || x.id == null) return;
+          if (!has(pos, x.id)) { pos[x.id] = out.length; out.push(x); return; }
+          const cur = out[pos[x.id]];
+          if (stamp(x) > stamp(cur) || (side === 1 && stamp(x) === stamp(cur))) out[pos[x.id]] = x;
+        });
+      });
+      return out;
+    };
+    const alive = (x) => !(has(deleted, x.id) && deleted[x.id] >= stamp(x));
+    const campaigns = unite(a.campaigns, b.campaigns).filter(alive)
+      .sort((x, y) => (Number(x.createdAt) || 0) - (Number(y.createdAt) || 0));
+    const liveCamp = Object.create(null);
+    campaigns.forEach((c) => { liveCamp[c.id] = true; });
+    const drafts = unite(a.drafts, b.drafts)
+      .filter((d) => alive(d) && !(has(deleted, d.campaignId) && !liveCamp[d.campaignId]));
+    // Historique : union par id, du plus récent au plus ancien, 2000 entrées au plus.
+    const seen = Object.create(null);
+    const history = list(a.history).concat(list(b.history))
+      .filter((h) => {
+        if (!h || h.id == null || seen[h.id] || has(deleted, h.id)) return false;
+        seen[h.id] = true;
+        return true;
+      })
+      .sort((x, y) => (Number(y.at) || 0) - (Number(x.at) || 0))
+      .slice(0, 2000);
+    // On oublie les suppressions de plus de 90 jours.
+    const kept = {};
+    Object.keys(deleted).forEach((id) => {
+      if (now - deleted[id] < 90 * DAY) kept[id] = deleted[id];
+    });
+    return { campaigns, drafts, history, deleted: kept };
+  }
+
+  /* ---------- Outils de test ---------- */
+  const NOW = Date.now();
+  const DAY = 86400000;
+  const T = NOW - 10 * DAY; // base de temps récente
+  const camp = (id, createdAt, updatedAt, name) => ({ id, name: name || id, createdAt, updatedAt, fileName: '' });
+  const draft = (id, campaignId, updatedAt, extra) => Object.assign({ id, campaignId, phone: '22901000000' + id.length, name: id, message: 'Bonjour ' + id, status: 'en_attente', error: null, updatedAt, sentAt: null }, extra || {});
+  const hist = (id, at) => ({ id, at, type: 'systeme', text: 'Entrée ' + id });
+  const ids = (l) => l.map((x) => x.id).join(',');
+  const results = [];
+
+  function line(text, cls) {
+    const div = document.createElement('div');
+    div.className = cls;
+    div.textContent = text;
+    document.body.appendChild(div);
+  }
+  function test(name, fn) {
+    let detail = null;
+    try { detail = fn(); } catch (e) { detail = 'exception : ' + (e && e.message ? e.message : e); }
+    const ok = detail === true || detail === undefined;
+    results.push(ok);
+    line(ok ? 'OK ' + name : 'ECHEC ' + name + ' : ' + detail, ok ? 'ok' : 'ko');
+  }
+  // Renvoie true ou un message décrivant l'écart.
+  function eq(got, want, what) {
+    const g = JSON.stringify(got), w = JSON.stringify(want);
+    return g === w ? true : (what ? what + ' : ' : '') + 'obtenu ' + g + ', attendu ' + w;
+  }
+  function all(...checks) {
+    for (const c of checks) if (c !== true) return c;
+    return true;
+  }
+
+  /* ---------- Tests ---------- */
+  test('union des campagnes, brouillons et historique', () => {
+    const a = { campaigns: [camp('c1', T, T)], drafts: [draft('d1', 'c1', T)], history: [hist('h1', T)], deleted: {} };
+    const b = { campaigns: [camp('c2', T + 5, T + 5)], drafts: [draft('d2', 'c2', T + 5)], history: [hist('h2', T + 5)], deleted: {} };
+    const m = mergeStates(a, b);
+    return all(eq(ids(m.campaigns), 'c1,c2', 'campagnes'), eq(ids(m.drafts), 'd1,d2', 'brouillons'), eq(ids(m.history), 'h2,h1', 'historique'));
+  });
+
+  test('updatedAt le plus récent gagne (dans les deux sens)', () => {
+    const old = draft('d1', 'c1', T, { status: 'en_attente' });
+    const neu = draft('d1', 'c1', T + 1000, { status: 'envoye', sentAt: T + 1000 });
+    const c = [camp('c1', T, T)];
+    const m1 = mergeStates({ campaigns: c, drafts: [neu] }, { campaigns: c, drafts: [old] });
+    const m2 = mergeStates({ campaigns: c, drafts: [old] }, { campaigns: c, drafts: [neu] });
+    const c1 = mergeStates({ campaigns: [camp('c1', T, T + 50, 'Nouveau nom')] }, { campaigns: [camp('c1', T, T, 'Ancien nom')] });
+    return all(eq(m1.drafts[0].status, 'envoye', 'a plus récent'), eq(m2.drafts[0].status, 'envoye', 'b plus récent'), eq(c1.campaigns[0].name, 'Nouveau nom', 'campagne renommée'));
+  });
+
+  test('égalité de updatedAt : la version de b est gardée', () => {
+    const c = [camp('c1', T, T)];
+    const m = mergeStates({ campaigns: c, drafts: [draft('d1', 'c1', T, { message: 'A' })] }, { campaigns: c, drafts: [draft('d1', 'c1', T, { message: 'B' })] });
+    return all(eq(m.drafts.length, 1, 'nombre'), eq(m.drafts[0].message, 'B', 'message'));
+  });
+
+  test('updatedAt absent : createdAt sert de date de modification', () => {
+    const m = mergeStates({ campaigns: [{ id: 'c1', name: 'Récente', createdAt: T + 10 }] }, { campaigns: [{ id: 'c1', name: 'Ancienne', createdAt: T }] });
+    return eq(m.campaigns[0].name, 'Récente');
+  });
+
+  test('suppression d\'un brouillon', () => {
+    const c = [camp('c1', T, T)];
+    const a = { campaigns: c, drafts: [draft('d1', 'c1', T), draft('d2', 'c1', T)], deleted: {} };
+    const b = { campaigns: c, drafts: [draft('d2', 'c1', T)], deleted: { d1: T + 100 } };
+    const m1 = mergeStates(a, b), m2 = mergeStates(b, a);
+    return all(eq(ids(m1.drafts), 'd2', 'a,b'), eq(ids(m2.drafts), 'd2', 'b,a'), eq(m1.deleted.d1, T + 100, 'deleted gardé'));
+  });
+
+  test('suppression d\'une campagne avec ses brouillons', () => {
+    const a = { campaigns: [camp('c1', T, T), camp('c2', T + 1, T + 1)], drafts: [draft('d1', 'c1', T), draft('d2', 'c1', T + 500), draft('d3', 'c2', T)] };
+    const b = { campaigns: [camp('c2', T + 1, T + 1)], drafts: [draft('d3', 'c2', T)], deleted: { c1: T + 100 } };
+    const m = mergeStates(a, b);
+    // d2 a été modifié après la suppression de la campagne, mais sa campagne n'existe plus : il part aussi.
+    return all(eq(ids(m.campaigns), 'c2', 'campagnes'), eq(ids(m.drafts), 'd3', 'brouillons'));
+  });
+
+  test('élément modifié APRÈS sa suppression : il est gardé', () => {
+    const c = [camp('c1', T, T)];
+    const a = { campaigns: c, drafts: [draft('d1', 'c1', T + 200, { message: 'modifié après' })] };
+    const b = { campaigns: c, drafts: [], deleted: { d1: T + 100 } };
+    const m = mergeStates(a, b);
+    const mc = mergeStates({ campaigns: [camp('c9', T, T + 300)] }, { deleted: { c9: T + 100 } });
+    const eqStamp = mergeStates({ campaigns: c, drafts: [draft('d5', 'c1', T + 100)] }, { deleted: { d5: T + 100 } });
+    return all(eq(ids(m.drafts), 'd1', 'brouillon'), eq(ids(mc.campaigns), 'c9', 'campagne'), eq(ids(eqStamp.drafts), '', 'suppression à la même date (>=)'));
+  });
+
+  test('campagne restaurée après suppression : ses brouillons sont gardés', () => {
+    const a = { campaigns: [camp('c1', T, T + 300)], drafts: [draft('d1', 'c1', T + 300)] };
+    const b = { deleted: { c1: T + 100, d1: T + 100 } };
+    const m = mergeStates(a, b);
+    return all(eq(ids(m.campaigns), 'c1', 'campagne'), eq(ids(m.drafts), 'd1', 'brouillon'));
+  });
+
+  test('historique trié du plus récent au plus ancien et limité à 2000', () => {
+    const ha = [], hb = [];
+    for (let i = 0; i < 1500; i++) ha.push(hist('a' + i, T + i * 2));
+    for (let i = 0; i < 1500; i++) hb.push(hist('b' + i, T + i * 2 + 1));
+    hb.push(hist('a5', T + 10)); // doublon
+    const m = mergeStates({ history: ha }, { history: hb });
+    let sorted = true;
+    for (let i = 1; i < m.history.length; i++) if (m.history[i - 1].at < m.history[i].at) { sorted = false; break; }
+    const unique = new Set(m.history.map((h) => h.id)).size === m.history.length;
+    return all(eq(m.history.length, 2000, 'taille'), eq(sorted, true, 'tri'), eq(unique, true, 'sans doublon'), eq(m.history[0].id, 'b1499', 'plus récent'));
+  });
+
+  test('entrée d\'historique supprimée (historique vidé) : retirée', () => {
+    const m = mergeStates({ history: [hist('h1', T), hist('h2', T + 1)] }, { history: [], deleted: { h1: T + 5 } });
+    return eq(ids(m.history), 'h2');
+  });
+
+  test('deleted : la date la plus récente est gardée', () => {
+    const m = mergeStates({ deleted: { x: T + 1, y: T + 9 } }, { deleted: { x: T + 5, y: T + 2, z: T } });
+    return eq(m.deleted, { x: T + 5, y: T + 9, z: T });
+  });
+
+  test('nettoyage des deleted de plus de 90 jours', () => {
+    const m = mergeStates({ deleted: { vieux: NOW - 91 * DAY, recent: NOW - 10 * DAY } }, { deleted: { tresVieux: NOW - 400 * DAY } });
+    return eq(Object.keys(m.deleted), ['recent']);
+  });
+
+  test('entrée sans deleted (ancien format)', () => {
+    const a = { campaigns: [camp('c1', T, T)], drafts: [draft('d1', 'c1', T)], history: [hist('h1', T)] };
+    const b = { campaigns: [], drafts: [], history: [] };
+    const m = mergeStates(a, b);
+    const m2 = mergeStates(undefined, { campaigns: [camp('c2', T, T)] });
+    return all(eq(ids(m.campaigns) + '|' + ids(m.drafts) + '|' + ids(m.history), 'c1|d1|h1', 'contenu'), eq(m.deleted, {}, 'deleted'), eq(ids(m2.campaigns), 'c2', 'a absent'));
+  });
+
+  test('campagnes triées par date de création croissante', () => {
+    const m = mergeStates({ campaigns: [camp('c3', T + 30, T + 30), camp('c1', T + 10, T + 10)] }, { campaigns: [camp('c2', T + 20, T + 20)] });
+    return eq(ids(m.campaigns), 'c1,c2,c3');
+  });
+
+  test('ordre stable des brouillons : celui de a, puis les nouveaux de b', () => {
+    const c = [camp('c1', T, T)];
+    const a = { campaigns: c, drafts: [draft('d3', 'c1', T), draft('d1', 'c1', T)] };
+    const b = { campaigns: c, drafts: [draft('d1', 'c1', T + 9), draft('d4', 'c1', T), draft('d2', 'c1', T)] };
+    const m = mergeStates(a, b);
+    return all(eq(ids(m.drafts), 'd3,d1,d4,d2', 'ordre'), eq(m.drafts[1].updatedAt, T + 9, 'version gagnante à sa place'));
+  });
+
+  test('les réglages ne sont jamais fusionnés', () => {
+    const m = mergeStates({ settings: { pinHash: 'abc' } }, { settings: { pinHash: 'def' } });
+    return eq(Object.keys(m), ['campaigns', 'drafts', 'history', 'deleted']);
+  });
+
+  test('idempotence : merge(a, a) = a', () => {
+    const a = {
+      campaigns: [camp('c1', T, T), camp('c2', T + 1, T + 4)],
+      drafts: [draft('d1', 'c1', T), draft('d2', 'c2', T + 3, { status: 'envoye', sentAt: T + 3 })],
+      history: [hist('h2', T + 2), hist('h1', T + 1)],
+      deleted: { old: T - DAY }
+    };
+    const m = mergeStates(a, a);
+    const m2 = mergeStates(m, m);
+    return all(eq(m, a, 'merge(a, a)'), eq(m2, m, 'merge(m, m)'));
+  });
+
+  test('commutativité du contenu : merge(a, b) et merge(b, a) gardent les mêmes versions', () => {
+    const a = { campaigns: [camp('c1', T, T)], drafts: [draft('d1', 'c1', T + 5), draft('d2', 'c1', T)], deleted: { d3: T + 1 } };
+    const b = { campaigns: [camp('c1', T, T)], drafts: [draft('d2', 'c1', T + 7), draft('d3', 'c1', T)] };
+    const key = (m) => m.drafts.map((d) => d.id + ':' + d.updatedAt).sort().join(',');
+    return eq(key(mergeStates(a, b)), key(mergeStates(b, a)));
+  });
+
+  const okCount = results.filter(Boolean).length;
+  line('RESULTAT ' + okCount + '/' + results.length, 'total ' + (okCount === results.length ? 'ok' : 'ko'));
+})();
+</script>
+</body>
+</html>
