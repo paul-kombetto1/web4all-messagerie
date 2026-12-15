@@ -13,19 +13,14 @@ Plateforme de DeafSync pour préparer et envoyer les messages WhatsApp de la cam
 
 ## Bon à savoir
 
-- **Où sont les données** : sans synchronisation, elles restent dans le navigateur qui les a créées (localStorage), sans serveur. Avec la synchronisation, elles sont aussi enregistrées dans votre Google Sheet. Pensez à exporter une sauvegarde régulièrement.
+- **Où sont les données** : elles sont gardées en local dans le navigateur (localStorage) pour fonctionner hors ligne et enregistrées dans votre compte pour être retrouvées sur tous vos appareils. Pensez à exporter une sauvegarde régulièrement.
 - **Code PIN** : le code PIN facultatif protège l'accès sur l'appareil.
 
-## Synchronisation entre appareils
+## Comptes et synchronisation
 
-Pour retrouver les mêmes campagnes, brouillons et historique sur le téléphone et l'ordinateur, gratuitement, l'application peut utiliser **votre propre Google Sheet** comme stockage, via un petit script Google Apps Script publié en application Web. Le code du script est dans [`apps-script/Code.gs`](apps-script/Code.gs).
+Chaque utilisateur crée son compte (nom d'utilisateur et mot de passe) et retrouve automatiquement ses campagnes, brouillons et historique sur tous ses appareils, sans rien configurer. Les données sont gardées en local et fusionnées sans perte avec le compte (récupération au démarrage, au retour sur l'onglet et toutes les minutes ; envoi 2 secondes après chaque modification). Hors ligne, l'application continue de fonctionner et se resynchronise ensuite. Les réglages (code PIN, indicatif, etc.) restent propres à chaque appareil.
 
-1. Créez un Google Sheet, ouvrez **Extensions > Apps Script** et collez le contenu de `apps-script/Code.gs`.
-2. Remplacez `CHANGE-MOI` par un code secret de votre choix.
-3. **Déployer > Nouveau déploiement > Application Web** : exécuter en tant que « Moi », accès « Tout le monde ». Copiez l'adresse qui se termine par `/exec`.
-4. Dans l'application, sur chaque appareil : **Paramètres > Synchronisation**, collez l'adresse et le code, puis « Connecter cet appareil ».
-
-Principe : chaque appareil garde ses données en local et échange avec le script (récupération au démarrage, au retour sur l'onglet et toutes les minutes ; envoi 2 secondes après chaque modification). Les deux versions sont fusionnées sans perte : la modification la plus récente l'emporte et les suppressions sont propagées. Hors ligne, l'application continue de fonctionner et se resynchronise ensuite. Les réglages (code PIN, indicatif, etc.) restent propres à chaque appareil. Le Google Sheet contient un onglet caché `_donnees` (ne pas le modifier) et deux onglets lisibles, **Suivi** et **Historique**, réécrits à chaque synchronisation. Après une modification du script, publiez une nouvelle version (Déployer > Gérer les déploiements).
+Côté hébergement, le stockage repose sur un Google Sheet derrière un script Google Apps Script ([`apps-script/Code.gs`](apps-script/Code.gs) et [`apps-script/appsscript.json`](apps-script/appsscript.json)) publié en application Web (exécuté en tant que propriétaire, accessible à tout le monde). L'administrateur déploie le dossier `apps-script/` avec `clasp` puis renseigne l'adresse `/exec` obtenue dans la constante `API_URL` en haut de [`js/app.js`](js/app.js). Pour fermer les inscriptions, il suffit de passer `INSCRIPTIONS_OUVERTES` à `false` dans `Code.gs` et de redéployer.
 
 La fusion est testée par la page autonome [`test/merge-test.html`](test/merge-test.html) (à ouvrir dans un navigateur).
 

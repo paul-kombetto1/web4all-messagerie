@@ -1,26 +1,36 @@
-/* Web4All — Messagerie : synchronisation entre appareils (Google Apps Script, moteur V8).
+/* Web4All — Messagerie : comptes et synchronisation entre appareils (Google Apps Script, moteur V8).
 
-   Installation :
-   1. Ouvrez votre Google Sheet, puis Extensions > Apps Script.
-   2. Remplacez tout le contenu de Code.gs par ce fichier et changez CODE_ACCES ci-dessous.
-   3. Déployer > Nouveau déploiement > type « Application Web »,
-      Exécuter en tant que : Moi ; Qui a accès : Tout le monde.
-   4. Copiez l'adresse qui se termine par /exec et collez-la dans Paramètres > Synchronisation,
-      avec le même code d'accès.
-   Après une modification de ce fichier : Déployer > Gérer les déploiements > Modifier > Nouvelle version.
+   Déployé en application Web (« Exécuter en tant que : Moi », « Qui a accès : Tout le monde »).
+   Onglets utilisés dans le Google Sheet (créés automatiquement au besoin) :
+   - « _comptes » (caché) : comptes utilisateurs (utilisateur | sel | empreinte | cree_le).
+   - « _sessions » (caché) : sessions actives (jeton | utilisateur | expire_le).
+   - « _etat_<utilisateur> » (caché) : état JSON de chaque utilisateur, découpé par morceaux.
+   - « Suivi - <utilisateur> » et « Historique - <utilisateur> » : vues lisibles réécrites à chaque push.
+   Les autres onglets du classeur ne sont jamais touchés. */
 
-   Onglets utilisés : « _donnees » (caché, ne pas modifier), « Suivi » et « Historique »
-   (réécrits à chaque synchronisation). Les autres onglets ne sont jamais touchés. */
+// À exécuter une seule fois (bouton « Exécuter ») pour autoriser le script à utiliser ce Google Sheet.
+function autoriser() {
+  SpreadsheetApp.getActiveSpreadsheet().getName();
+  CacheService.getScriptCache();
+  LockService.getScriptLock();
+}
 
-// Remplacez 'CHANGE-MOI' par un code secret de votre choix (le même que celui saisi dans l'application).
-// Tant qu'il vaut 'CHANGE-MOI', toutes les demandes sont refusées.
-const CODE_ACCES = 'CHANGE-MOI';
+// Mettre false pour empêcher la création de nouveaux comptes.
+const INSCRIPTIONS_OUVERTES = true;
 
-const ONGLET_DONNEES = '_donnees';
-const ONGLET_SUIVI = 'Suivi';
-const ONGLET_HISTORIQUE = 'Historique';
+const ONGLET_COMPTES = '_comptes';
+const ONGLET_SESSIONS = '_sessions';
+const PREFIXE_ETAT = '_etat_';
 const TAILLE_MORCEAU = 40000;
 const FUSEAU = 'Africa/Porto-Novo';
+const REGEX_UTILISATEUR = /^[a-z0-9._-]{3,30}$/;
+const MIN_MDP = 6;
+const ITERATIONS_MDP = 2000;
+const DUREE_SESSION = 180 * 86400000; // 180 jours
+const MAX_ECHECS = 8;
+const FENETRE_ECHECS_MS = 15 * 60 * 1000; // 15 minutes
+const FENETRE_ECHECS_S = 15 * 60;
+
 const STATUTS = {
   en_attente: 'En attente',
   ouvert: 'Ouvert dans WhatsApp',
@@ -40,29 +50,20 @@ function doGet(e) {
   return reponse({ ok: true, app: 'web4all' });
 }
 
-// Corps attendu (texte JSON) : { code, action: 'pull' | 'push', state }.
+// Corps attendu (texte JSON) : { action, username, password, token, state }.
 function doPost(e) {
   try {
     const demande = JSON.parse((e && e.postData && e.postData.contents) || '{}');
-    if (CODE_ACCES === 'CHANGE-MOI' || demande.code !== CODE_ACCES) return reponse({ ok: false, error: 'code' });
+    const action = demande.action;
     const verrou = LockService.getScriptLock();
     verrou.waitLock(20000);
     try {
       const classeur = SpreadsheetApp.getActiveSpreadsheet();
-      const stocke = lireEtat(classeur);
-      if (demande.action === 'pull') {
-        return reponse({ ok: true, state: stocke, serverTime: Date.now() });
-      }
-      if (demande.action === 'push') {
-        // mergeStates ne garde que campaigns, drafts, history et deleted : les réglages ne sont jamais stockés.
-        const fusionne = mergeStates(stocke, demande.state || {});
-        const change = JSON.stringify(fusionne) !== JSON.stringify(stocke);
-        if (change) ecrireEtat(classeur, fusionne);
-        if (change || !classeur.getSheetByName(ONGLET_SUIVI) || !classeur.getSheetByName(ONGLET_HISTORIQUE)) {
-          majOngletsLisibles(classeur, fusionne);
-        }
-        return reponse({ ok: true, state: fusionne, serverTime: Date.now() });
-      }
+      if (action === 'signup') return actionSignup(classeur, demande);
+      if (action === 'login') return actionLogin(classeur, demande);
+      if (action === 'logout') return actionLogout(classeur, demande);
+      if (action === 'pull') return actionPull(classeur, demande);
+      if (action === 'push') return actionPush(classeur, demande);
       return reponse({ ok: false, error: 'action inconnue' });
     } finally {
       verrou.releaseLock();
@@ -76,24 +77,238 @@ function reponse(objet) {
   return ContentService.createTextOutput(JSON.stringify(objet)).setMimeType(ContentService.MimeType.JSON);
 }
 
-/* ---------- Stockage de l'état (onglet caché « _donnees ») ---------- */
+/* ---------- Actions ---------- */
+
+function actionSignup(classeur, demande) {
+  if (!INSCRIPTIONS_OUVERTES) return reponse({ ok: false, error: 'inscriptions_fermees' });
+  const utilisateur = normaliserUtilisateur(demande.username);
+  if (!REGEX_UTILISATEUR.test(utilisateur)) return reponse({ ok: false, error: 'utilisateur_invalide' });
+  const mdp = typeof demande.password === 'string' ? demande.password : '';
+  if (mdp.length < MIN_MDP) return reponse({ ok: false, error: 'mot_de_passe_court' });
+  if (trouverCompte(classeur, utilisateur)) return reponse({ ok: false, error: 'utilisateur_existe' });
+
+  const sel = Utilities.getUuid();
+  const empreinte = empreinteMotDePasse(sel, mdp);
+  ajouterCompte(classeur, utilisateur, sel, empreinte);
+  const jeton = creerSession(classeur, utilisateur);
+  return reponse({ ok: true, token: jeton, username: utilisateur });
+}
+
+function actionLogin(classeur, demande) {
+  const utilisateur = normaliserUtilisateur(demande.username);
+  const mdp = typeof demande.password === 'string' ? demande.password : '';
+  if (!REGEX_UTILISATEUR.test(utilisateur) || !mdp) return reponse({ ok: false, error: 'identifiants' });
+  if (tropDEssais(utilisateur)) return reponse({ ok: false, error: 'trop_essais' });
+
+  const compte = trouverCompte(classeur, utilisateur);
+  if (!compte) {
+    enregistrerEchec(utilisateur);
+    return reponse({ ok: false, error: 'identifiants' });
+  }
+  const calculee = empreinteMotDePasse(compte.sel, mdp);
+  if (!egaliteTempsConstant(calculee, compte.empreinte)) {
+    enregistrerEchec(utilisateur);
+    return reponse({ ok: false, error: 'identifiants' });
+  }
+
+  effacerEchecs(utilisateur);
+  const jeton = creerSession(classeur, utilisateur);
+  return reponse({ ok: true, token: jeton, username: utilisateur });
+}
+
+function actionLogout(classeur, demande) {
+  const jeton = typeof demande.token === 'string' ? demande.token : '';
+  if (jeton) supprimerSession(classeur, jeton);
+  return reponse({ ok: true });
+}
+
+function actionPull(classeur, demande) {
+  const utilisateur = verifierSession(classeur, demande.token);
+  if (!utilisateur) return reponse({ ok: false, error: 'session' });
+  const stocke = lireEtat(classeur, utilisateur);
+  return reponse({ ok: true, state: stocke, username: utilisateur, serverTime: Date.now() });
+}
+
+function actionPush(classeur, demande) {
+  const utilisateur = verifierSession(classeur, demande.token);
+  if (!utilisateur) return reponse({ ok: false, error: 'session' });
+  const stocke = lireEtat(classeur, utilisateur);
+  // mergeStates ne garde que campaigns, drafts, history et deleted : les réglages ne sont jamais stockés.
+  const fusionne = mergeStates(stocke, demande.state || {});
+  const change = JSON.stringify(fusionne) !== JSON.stringify(stocke);
+  if (change) ecrireEtat(classeur, utilisateur, fusionne);
+  const nomSuivi = 'Suivi - ' + utilisateur;
+  const nomHist = 'Historique - ' + utilisateur;
+  if (change || !classeur.getSheetByName(nomSuivi) || !classeur.getSheetByName(nomHist)) {
+    majOngletsLisibles(classeur, utilisateur, fusionne);
+  }
+  return reponse({ ok: true, state: fusionne, serverTime: Date.now() });
+}
+
+/* ---------- Comptes, mots de passe et limitation d'essais ---------- */
+
+function normaliserUtilisateur(v) {
+  return String(v == null ? '' : v).trim().toLowerCase();
+}
+
+// SHA-256 itéré 2000 fois sur (sel + mot de passe + empreinte précédente), encodé en base64.
+function empreinteMotDePasse(sel, mdp) {
+  const base = Utilities.newBlob(sel + mdp).getBytes();
+  let digest = [];
+  for (let i = 0; i < ITERATIONS_MDP; i++) {
+    digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, base.concat(digest));
+  }
+  return Utilities.base64Encode(digest);
+}
+
+function egaliteTempsConstant(a, b) {
+  const sa = String(a == null ? '' : a);
+  const sb = String(b == null ? '' : b);
+  let diff = sa.length ^ sb.length;
+  const max = Math.max(sa.length, sb.length);
+  for (let i = 0; i < max; i++) {
+    diff |= (sa.charCodeAt(i) || 0) ^ (sb.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}
+
+function lireEchecs(utilisateur) {
+  const brut = CacheService.getScriptCache().get('echecs:' + utilisateur);
+  if (!brut) return [];
+  try {
+    const liste = JSON.parse(brut);
+    if (!Array.isArray(liste)) return [];
+    const maintenant = Date.now();
+    return liste.filter((t) => maintenant - Number(t) < FENETRE_ECHECS_MS);
+  } catch (e) {
+    return [];
+  }
+}
+
+function tropDEssais(utilisateur) {
+  return lireEchecs(utilisateur).length >= MAX_ECHECS;
+}
+
+function enregistrerEchec(utilisateur) {
+  const liste = lireEchecs(utilisateur);
+  liste.push(Date.now());
+  CacheService.getScriptCache().put('echecs:' + utilisateur, JSON.stringify(liste), FENETRE_ECHECS_S);
+}
+
+function effacerEchecs(utilisateur) {
+  CacheService.getScriptCache().remove('echecs:' + utilisateur);
+}
+
+function ongletCache(classeur, nom, entetes) {
+  let feuille = classeur.getSheetByName(nom);
+  if (!feuille) {
+    feuille = classeur.insertSheet(nom);
+    try { feuille.hideSheet(); } catch (e) { /* impossible de cacher le seul onglet visible */ }
+  }
+  if (entetes && feuille.getLastRow() < 1) {
+    assurerTaille(feuille, 1, entetes.length);
+    feuille.getRange(1, 1, 1, entetes.length).setValues([entetes]);
+  }
+  return feuille;
+}
+
+function ongletComptes(classeur) {
+  return ongletCache(classeur, ONGLET_COMPTES, ['utilisateur', 'sel', 'empreinte', 'cree_le']);
+}
+
+function trouverCompte(classeur, utilisateur) {
+  const feuille = ongletComptes(classeur);
+  const n = feuille.getLastRow();
+  if (n < 2) return null;
+  const lignes = feuille.getRange(2, 1, n - 1, 4).getValues();
+  for (let i = 0; i < lignes.length; i++) {
+    if (String(lignes[i][0]) === utilisateur) {
+      return {
+        utilisateur: String(lignes[i][0]),
+        sel: String(lignes[i][1]),
+        empreinte: String(lignes[i][2]),
+        creeLe: Number(lignes[i][3]) || 0
+      };
+    }
+  }
+  return null;
+}
+
+function ajouterCompte(classeur, utilisateur, sel, empreinte) {
+  const feuille = ongletComptes(classeur);
+  const ligne = feuille.getLastRow() + 1;
+  assurerTaille(feuille, ligne, 4);
+  feuille.getRange(ligne, 1, 1, 4).setValues([[texte(utilisateur), texte(sel), texte(empreinte), Date.now()]]);
+}
+
+/* ---------- Sessions (onglet caché « _sessions ») ---------- */
+
+function ongletSessions(classeur) {
+  return ongletCache(classeur, ONGLET_SESSIONS, ['jeton', 'utilisateur', 'expire_le']);
+}
+
+function lireSessionsActives(feuille) {
+  const n = feuille.getLastRow();
+  if (n < 2) return [];
+  const maintenant = Date.now();
+  return feuille.getRange(2, 1, n - 1, 3).getValues()
+    .filter((l) => l[0] && l[1] && Number(l[2]) > maintenant)
+    .map((l) => ({ jeton: String(l[0]), utilisateur: String(l[1]), expireLe: Number(l[2]) }));
+}
+
+function ecrireSessions(feuille, sessions) {
+  const lignes = sessions.map((s) => [texte(s.jeton), texte(s.utilisateur), s.expireLe]);
+  const valeurs = [['jeton', 'utilisateur', 'expire_le']].concat(lignes);
+  feuille.clearContents();
+  assurerTaille(feuille, valeurs.length, 3);
+  feuille.getRange(1, 1, valeurs.length, 3).setValues(valeurs);
+}
+
+function creerSession(classeur, utilisateur) {
+  const feuille = ongletSessions(classeur);
+  const actives = lireSessionsActives(feuille);
+  const jeton = (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '');
+  const expireLe = Date.now() + DUREE_SESSION;
+  actives.push({ jeton, utilisateur, expireLe });
+  ecrireSessions(feuille, actives);
+  return jeton;
+}
+
+function verifierSession(classeur, jeton) {
+  if (typeof jeton !== 'string' || !jeton) return null;
+  const feuille = ongletSessions(classeur);
+  const n = feuille.getLastRow();
+  if (n < 2) return null;
+  const maintenant = Date.now();
+  const lignes = feuille.getRange(2, 1, n - 1, 3).getValues();
+  for (let i = 0; i < lignes.length; i++) {
+    if (Number(lignes[i][2]) > maintenant && egaliteTempsConstant(String(lignes[i][0]), jeton)) {
+      return String(lignes[i][1]);
+    }
+  }
+  return null;
+}
+
+function supprimerSession(classeur, jeton) {
+  const feuille = ongletSessions(classeur);
+  const actives = lireSessionsActives(feuille)
+    .filter((s) => !egaliteTempsConstant(s.jeton, jeton));
+  ecrireSessions(feuille, actives);
+}
+
+/* ---------- Stockage de l'état (onglets cachés « _etat_<utilisateur> ») ---------- */
 
 function etatVide() {
   return { campaigns: [], drafts: [], history: [], deleted: {} };
 }
 
-function ongletDonnees(classeur) {
-  let feuille = classeur.getSheetByName(ONGLET_DONNEES);
-  if (!feuille) {
-    feuille = classeur.insertSheet(ONGLET_DONNEES);
-    try { feuille.hideSheet(); } catch (e) { /* impossible de cacher le seul onglet visible */ }
-  }
-  return feuille;
+function ongletEtat(classeur, utilisateur) {
+  return ongletCache(classeur, PREFIXE_ETAT + utilisateur, null);
 }
 
 // Concatène les cellules non vides de la colonne A.
-function lireEtat(classeur) {
-  const feuille = ongletDonnees(classeur);
+function lireEtat(classeur, utilisateur) {
+  const feuille = ongletEtat(classeur, utilisateur);
   const n = feuille.getLastRow();
   if (n < 1) return etatVide();
   const json = feuille.getRange(1, 1, n, 1).getValues()
@@ -113,8 +328,8 @@ function lireEtat(classeur) {
 }
 
 // Découpe le JSON en morceaux de 40 000 caractères (une cellule chacun, colonne A).
-function ecrireEtat(classeur, etat) {
-  const feuille = ongletDonnees(classeur);
+function ecrireEtat(classeur, utilisateur, etat) {
+  const feuille = ongletEtat(classeur, utilisateur);
   const json = JSON.stringify(etat);
   const morceaux = [];
   let i = 0;
@@ -137,9 +352,9 @@ function assurerTaille(feuille, lignes, colonnes) {
   if (feuille.getMaxColumns() < colonnes) feuille.insertColumnsAfter(feuille.getMaxColumns(), colonnes - feuille.getMaxColumns());
 }
 
-/* ---------- Onglets lisibles « Suivi » et « Historique » ---------- */
+/* ---------- Onglets lisibles « Suivi - <utilisateur> » et « Historique - <utilisateur> » ---------- */
 
-function majOngletsLisibles(classeur, etat) {
+function majOngletsLisibles(classeur, utilisateur, etat) {
   const campagnes = {};
   etat.campaigns.forEach((c) => { campagnes[c.id] = c.name || ''; });
   const suivi = etat.drafts.map((d) => [
@@ -151,12 +366,12 @@ function majOngletsLisibles(classeur, etat) {
     texte(formaterDate(d.updatedAt)),
     texte(d.message || '')
   ]);
-  ecrireOnglet(classeur, ONGLET_SUIVI, ['Campagne', 'Nom', 'Numéro', 'Statut', 'Envoyé le', 'Modifié le', 'Message'], suivi);
+  ecrireOnglet(classeur, 'Suivi - ' + utilisateur, ['Campagne', 'Nom', 'Numéro', 'Statut', 'Envoyé le', 'Modifié le', 'Message'], suivi);
 
   const historique = etat.history.slice()
     .sort((x, y) => (Number(y.at) || 0) - (Number(x.at) || 0))
     .map((h) => [texte(formaterDate(h.at)), texte(TYPES_HISTORIQUE[h.type] || h.type || ''), texte(h.text || '')]);
-  ecrireOnglet(classeur, ONGLET_HISTORIQUE, ['Date', 'Type', 'Détail'], historique);
+  ecrireOnglet(classeur, 'Historique - ' + utilisateur, ['Date', 'Type', 'Détail'], historique);
 }
 
 // Réécrit entièrement un onglet en une seule opération, en-tête en gras et figée.

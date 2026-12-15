@@ -1,10 +1,11 @@
 /* Web4All — Messagerie (DeafSync)
    Application statique : import CSV -> brouillons -> envoi via lien officiel WhatsApp (wa.me).
-   Sans synchronisation, les données restent dans ce navigateur (localStorage).
-   Avec la synchronisation, elles sont aussi enregistrées dans votre Google Sheet
-   (script Google Apps Script : apps-script/Code.gs). */
+   Les données sont gardées localement (localStorage) et synchronisées avec votre compte
+   via Google Apps Script (apps-script/Code.gs). */
 (() => {
   'use strict';
+
+  const API_URL = 'https://script.google.com/macros/s/AKfycbyY5unVVs7NElWe4Eg727akQlfgmkjldALYCdSWlXfYlqu9a4VsaZmd8NEC40LSzpg/exec'; // adresse /exec du script Google, renseignée au déploiement
 
   /* ---------- Données ---------- */
   const KEY = 'web4all.v1';
@@ -295,6 +296,8 @@
     users: '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8"/>',
     undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/>',
     sync: '<path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"/><path d="M21 3v5h-5M3 21v-5h5"/>',
+    eye: '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>',
+    eyeOff: '<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><path d="M1 1l22 22"/>',
     whatsapp: '<path d="M20.5 3.5A11.8 11.8 0 0 0 1.9 17.8L.3 23.7l6-1.6A11.8 11.8 0 0 0 20.5 3.5zM12.1 21.6a9.8 9.8 0 0 1-5-1.4l-.4-.2-3.6.9 1-3.5-.2-.4a9.8 9.8 0 1 1 8.2 4.6zm5.4-7.3c-.3-.2-1.8-.9-2-1s-.5-.1-.7.1-.8 1-1 1.2-.4.2-.7.1a8 8 0 0 1-4-3.5c-.3-.5.3-.5.9-1.6.1-.2 0-.4 0-.5l-.9-2.2c-.2-.6-.5-.5-.7-.5h-.6a1.1 1.1 0 0 0-.8.4 3.4 3.4 0 0 0-1 2.5 5.9 5.9 0 0 0 1.2 3.1 13.5 13.5 0 0 0 5.2 4.6c1.9.8 2.7.9 3.6.8a3.1 3.1 0 0 0 2-1.4 2.5 2.5 0 0 0 .2-1.4c-.1-.1-.3-.2-.7-.4z"/>'
   };
   const icon = (name, cls = '') => name === 'whatsapp'
@@ -596,9 +599,9 @@
   function viewSettings() {
     const s = S.settings;
     const pinOk = !!(window.crypto && crypto.subtle);
-    return pageHead('Paramètres', 'Réglez l\'envoi et protégez l\'accès.') +
+    return pageHead('Paramètres', 'Gérez votre compte, réglez l\'envoi et protégez l\'accès.') +
       '<div class="settings">' +
-      syncPanel() +
+      accountPanel() +
 
       '<section class="panel"><h2>Envoi</h2>' +
       '<label class="switch"><input id="set-auto" type="checkbox"' + (s.autoConfirm ? ' checked' : '') + '><span class="sw"></span><span>Considérer un message comme envoyé dès son ouverture dans WhatsApp</span></label>' +
@@ -616,30 +619,25 @@
         ? '<p>Un code PIN protège l\'accès sur cet appareil.</p><div class="row-actions left"><button class="btn btn-ghost" data-action="pin-set">Changer le code</button><button class="btn btn-danger-ghost" data-action="pin-remove">Retirer le code</button><button class="btn btn-dark" data-action="lock">' + icon('lock') + 'Verrouiller maintenant</button></div>'
         : '<p>Ajoutez un code PIN pour protéger l\'accès sur cet appareil.</p><button class="btn btn-dark" data-action="pin-set">' + icon('lock') + 'Définir un code PIN</button>')
         : '<p class="muted">Le verrouillage par code demande une connexion sécurisée (https).</p>') +
-      '<p class="hint">Protège l\'accès sur cet appareil. Sans synchronisation, les données restent dans ce navigateur. Avec la synchronisation, elles sont aussi enregistrées dans votre Google Sheet.</p></section>' +
+      '<p class="hint">Protège l\'accès sur cet appareil. Vos données sont enregistrées dans votre compte et accessibles sur vos autres appareils.</p></section>' +
 
       '<section class="panel"><h2>Données</h2>' +
-      '<p class="muted">' + plural(S.campaigns.length, 'campagne', 'campagnes') + ' · ' + plural(S.drafts.length, 'brouillon', 'brouillons') + '. ' +
-      (syncOn() ? 'Elles sont aussi enregistrées dans votre Google Sheet ; une sauvegarde reste utile.' : 'Faites une sauvegarde régulière : vider le navigateur efface les données.') + '</p>' +
+      '<p class="muted">' + plural(S.campaigns.length, 'campagne', 'campagnes') + ' · ' + plural(S.drafts.length, 'brouillon', 'brouillons') + '. Elles sont enregistrées dans votre compte ; une sauvegarde reste utile.</p>' +
       '<div class="row-actions left"><button class="btn btn-ghost" data-action="backup">' + icon('download') + 'Exporter une sauvegarde</button>' +
       '<button class="btn btn-ghost" data-action="restore">' + icon('upload') + 'Restaurer une sauvegarde</button>' +
       '<button class="btn btn-danger-ghost" data-action="wipe">' + icon('trash') + 'Tout effacer</button></div></section>' +
       '</div>';
   }
 
-  function syncPanel() {
-    const c = sync.cfg, on = syncOn();
-    return '<section class="panel"><h2>Synchronisation</h2>' +
-      '<p class="muted">Retrouvez vos campagnes et votre historique sur tous vos appareils. Les données sont enregistrées dans votre propre Google Sheet.</p>' +
+  function accountPanel() {
+    const user = session ? session.username : '';
+    return '<section class="panel"><h2>Compte</h2>' +
+      '<p>Connecté en tant que <b>' + esc(user) + '</b>.</p>' +
       syncStatusLine() +
-      '<div class="field"><label for="sync-url">Adresse du script Google</label><input id="sync-url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://script.google.com/macros/s/…/exec" value="' + esc(c.url) + '"' + (on ? ' disabled' : '') + '></div>' +
-      '<div class="field"><label for="sync-code">Code d\'accès</label><input id="sync-code" type="password" autocomplete="off" value="' + esc(c.code) + '"' + (on ? ' disabled' : '') + '>' +
-      (on ? '' : '<p class="hint">Le code du script est ici : <a href="https://github.com/paul-kombetto1/web4all-messagerie/blob/main/apps-script/Code.gs" target="_blank" rel="noopener">Code.gs</a>. Collez-le dans Extensions &gt; Apps Script de votre Google Sheet.</p>') + '</div>' +
-      (on
-        ? '<div class="row-actions left"><button class="btn btn-primary" data-action="sync-now">' + icon('sync') + 'Synchroniser maintenant</button>' +
-          '<button class="btn btn-danger-ghost" data-action="sync-disconnect">Déconnecter cet appareil</button></div>'
-        : '<button class="btn btn-primary" data-action="sync-connect">' + icon('sync') + 'Connecter cet appareil</button>') +
-      '</section>';
+      '<div class="row-actions left">' +
+      '<button class="btn btn-primary" data-action="sync-now">' + icon('sync') + 'Synchroniser maintenant</button>' +
+      '<button class="btn btn-danger-ghost" data-action="logout">Se déconnecter</button>' +
+      '</div></section>';
   }
 
   /* ---------- Import ---------- */
@@ -853,12 +851,14 @@
   }
 
   /* ---------- Code PIN ---------- */
+  let pinUnlocked = false;
   async function sha256(text) {
     const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('web4all:' + text));
     return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
   }
 
   function showLock() {
+    pinUnlocked = false;
     closeModal();
     let el = $('#lock');
     if (!el) { el = document.createElement('div'); el.id = 'lock'; document.body.appendChild(el); }
@@ -872,6 +872,7 @@
       e.preventDefault();
       const v = $('#lock-pin').value;
       if (await sha256(v) === S.settings.pinHash) {
+        pinUnlocked = true;
         el.remove();
         document.body.classList.remove('locked');
       } else {
@@ -907,23 +908,52 @@
     toast('Code PIN retiré.', 'success');
   }
 
-  /* ---------- Synchronisation (Google Sheet via Google Apps Script) ----------
-     Configuration propre à cet appareil, jamais incluse dans S ni dans les sauvegardes. */
-  const SYNC_KEY = 'web4all.sync';
+  /* ---------- Compte et synchronisation ----------
+     Session et propriétaire propres à cet appareil, jamais inclus dans S ni dans les sauvegardes. */
+  const SESSION_KEY = 'web4all.session';
+  const OWNER_KEY = 'web4all.owner';
   const SYNC_EVERY = 60000;
-  const sync = { cfg: loadSyncCfg(), state: 'idle', busy: false, again: null, timer: null, blocked: false, lastError: '' };
+  const USER_RE = /^[a-z0-9._-]{3,30}$/;
+  const AUTH_ERRORS = {
+    identifiants: 'Nom d\'utilisateur ou mot de passe incorrect.',
+    utilisateur_existe: 'Ce nom d\'utilisateur est déjà pris.',
+    utilisateur_invalide: 'Nom d\'utilisateur : 3 à 30 caractères, lettres, chiffres, point, tiret ou tiret bas.',
+    mot_de_passe_court: 'Le mot de passe doit contenir au moins 6 caractères.',
+    confirmation: 'Les deux mots de passe ne correspondent pas.',
+    trop_essais: 'Trop d\'essais. Réessayez dans 15 minutes.',
+    inscriptions_fermees: 'La création de comptes est fermée.',
+    network: 'Connexion impossible. Vérifiez votre accès à internet.',
+    no_api: 'Le service de connexion n\'est pas encore configuré.'
+  };
 
-  function loadSyncCfg() {
+  let session = loadSession();
+  const sync = { state: 'idle', busy: false, action: null, again: null, timer: null, lastSync: 0, lastError: '', promise: null };
+
+  function loadSession() {
     try {
-      const raw = JSON.parse(localStorage.getItem(SYNC_KEY));
-      if (isObj(raw)) return { url: String(raw.url || ''), code: String(raw.code || ''), lastSync: Number(raw.lastSync) || 0 };
-    } catch (e) { /* configuration illisible : synchronisation désactivée */ }
-    return { url: '', code: '', lastSync: 0 };
+      const raw = JSON.parse(localStorage.getItem(SESSION_KEY));
+      if (isObj(raw) && typeof raw.token === 'string' && raw.token && typeof raw.username === 'string' && raw.username) {
+        return { token: raw.token, username: raw.username };
+      }
+    } catch (e) { /* session illisible */ }
+    return null;
   }
-  function saveSyncCfg() {
-    try { localStorage.setItem(SYNC_KEY, JSON.stringify(sync.cfg)); } catch (e) { /* stockage plein : la configuration reste en mémoire */ }
+  function saveSession(sess) {
+    try {
+      if (sess) localStorage.setItem(SESSION_KEY, JSON.stringify({ token: sess.token, username: sess.username }));
+      else localStorage.removeItem(SESSION_KEY);
+    } catch (e) { /* stockage plein : la session reste en mémoire */ }
   }
-  const syncOn = () => !!(sync.cfg.url && sync.cfg.code);
+  function loadOwner() {
+    try { return localStorage.getItem(OWNER_KEY) || ''; } catch (e) { return ''; }
+  }
+  function saveOwner(username) {
+    try {
+      if (username) localStorage.setItem(OWNER_KEY, username);
+      else localStorage.removeItem(OWNER_KEY);
+    } catch (e) { /* stockage plein */ }
+  }
+  const syncOn = () => !!(session && session.token && session.username);
   // Seules ces données sont partagées : les réglages (code PIN, etc.) restent propres à chaque appareil.
   const sharedState = () => ({ campaigns: S.campaigns, drafts: S.drafts, history: S.history, deleted: S.deleted });
   // Empreinte du contenu (identifiants et dates de modification), indépendante de l'ordre.
@@ -946,24 +976,20 @@
   // Petit indicateur de la barre du haut (et du menu latéral sur ordinateur).
   function syncIndicator() {
     if (!syncOn()) return '';
-    const last = sync.cfg.lastSync;
-    const labels = { busy: 'Synchronisation…', offline: 'Hors ligne', error: 'Erreur de synchronisation', code: 'Code d\'accès refusé' };
+    const last = sync.lastSync;
+    const labels = { busy: 'Synchronisation…', offline: 'Hors ligne', error: 'Erreur de synchronisation' };
     const st = labels[sync.state] ? sync.state : (last ? 'ok' : 'busy');
     const text = labels[st] || 'Synchronisé · ' + fmtClock(last);
     return '<span class="sync-ind sync-' + st + '" data-sync-ind title="' + esc(text) + '"><i class="sync-dot"></i><span>' + esc(text) + '</span></span>';
   }
 
   function syncStatusLine() {
-    let cls = 'off', title = 'Pas encore connecté', sub = 'Collez l\'adresse du script et votre code d\'accès, puis connectez cet appareil.';
-    if (syncOn()) {
-      cls = '';
-      title = 'Connecté' + (sync.cfg.lastSync ? ' · dernière synchronisation ' + syncWhen(sync.cfg.lastSync) : '');
-      sub = 'Vos modifications sont envoyées automatiquement.';
-      if (sync.state === 'busy') sub = 'Synchronisation en cours…';
-      if (sync.state === 'offline') { cls = 'off'; sub = 'Hors ligne : vos modifications seront envoyées au retour de la connexion.'; }
-      if (sync.state === 'error') { cls = 'bad'; sub = 'Erreur de synchronisation' + (sync.lastError ? ' : ' + sync.lastError : '') + '. Nouvel essai automatique.'; }
-      if (sync.state === 'code') { cls = 'bad'; title = 'Code d\'accès refusé'; sub = 'Le code ne correspond pas à celui du script. Déconnectez cet appareil puis reconnectez-le avec le bon code.'; }
-    }
+    let cls = '';
+    let title = sync.lastSync ? 'Synchronisé · dernière synchronisation ' + syncWhen(sync.lastSync) : 'Synchronisé';
+    let sub = 'Vos modifications sont enregistrées automatiquement dans votre compte.';
+    if (sync.state === 'busy') sub = 'Synchronisation en cours…';
+    if (sync.state === 'offline') { cls = 'off'; sub = 'Hors ligne : vos modifications seront envoyées au retour de la connexion.'; }
+    if (sync.state === 'error') { cls = 'bad'; sub = 'Erreur de synchronisation' + (sync.lastError ? ' : ' + sync.lastError : '') + '. Nouvel essai automatique.'; }
     return '<div class="status-line' + (cls ? ' ' + cls : '') + '" id="sync-status"><span class="pulse"></span><div><b>' + esc(title) + '</b><p class="muted small">' + esc(sub) + '</p></div></div>';
   }
 
@@ -975,16 +1001,16 @@
   }
 
   // Requête vers le script. text/plain évite la requête préalable CORS ; fetch suit la redirection d'Apps Script.
-  async function syncRequest(action, cfg) {
-    const c = cfg || sync.cfg;
+  async function apiRequest(payload) {
+    if (!API_URL) return { ok: false, error: 'no_api' };
     const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
     const timer = ctrl ? setTimeout(() => ctrl.abort(), 25000) : null;
     let res;
     try {
-      res = await fetch(c.url, {
+      res = await fetch(API_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ code: c.code, action, state: action === 'push' ? sharedState() : undefined }),
+        body: JSON.stringify(payload),
         signal: ctrl ? ctrl.signal : undefined,
         redirect: 'follow'
       });
@@ -994,9 +1020,9 @@
     }
     try {
       const j = await res.json();
-      if (j && j.ok && isObj(j.state)) return { ok: true, state: j.state };
-      if (j && j.error === 'code') return { ok: false, error: 'code' };
-      return { ok: false, error: 'server', message: String((j && j.error) || 'réponse inattendue') };
+      if (j && j.ok) return j;
+      if (j && j.error) return { ok: false, error: String(j.error) };
+      return { ok: false, error: 'server', message: 'réponse inattendue' };
     } catch (e) {
       return e && e.name === 'AbortError' ? { ok: false, error: 'network' } : { ok: false, error: 'server', message: 'réponse inattendue' };
     } finally {
@@ -1006,14 +1032,14 @@
 
   // Fusionne l'état du serveur avec l'état local ACTUEL (une modification faite pendant la requête est gardée).
   // Renvoie true si l'appareil a des données que le serveur n'a pas encore.
-  function applyRemote(remote) {
+  function applyRemote(remote, skipRefresh) {
     const local = sharedState();
     const merged = mergeStates(local, remote);
     const sig = syncSig(merged);
     if (sig !== syncSig(local)) {
       S = { campaigns: merged.campaigns, drafts: merged.drafts, history: merged.history, deleted: merged.deleted, settings: S.settings };
       save(true);
-      refreshAfterSync();
+      if (!skipRefresh) refreshAfterSync();
     }
     return sig !== syncSig(remote);
   }
@@ -1031,91 +1057,245 @@
 
   // Envoi différé de 2 s après chaque enregistrement.
   function schedulePush() {
-    if (!syncOn() || sync.blocked) return;
+    if (!syncOn() || !API_URL) return;
     clearTimeout(sync.timer);
     sync.timer = setTimeout(() => syncRun('push'), 2000);
   }
 
   // Une seule requête à la fois ; ce qui arrive pendant une requête est rejoué ensuite.
   async function syncRun(action) {
-    if (!syncOn() || sync.blocked) return 'off';
+    if (!syncOn() || !API_URL) return 'off';
     if (sync.busy) { if (action === 'push' || !sync.again) sync.again = action; return 'busy'; }
     if (action === 'push') clearTimeout(sync.timer);
     if (navigator.onLine === false) { setSyncState('offline'); return 'offline'; }
-    const url = sync.cfg.url;
+    const token = session.token;
     sync.busy = true;
+    sync.action = action;
     sync.again = null;
     setSyncState('busy');
-    const res = await syncRequest(action);
+    const req = apiRequest({ action, token, state: action === 'push' ? sharedState() : undefined });
+    sync.promise = req;
+    const res = await req;
     sync.busy = false;
-    if (!syncOn() || sync.cfg.url !== url) { setSyncState('idle'); return 'off'; } // déconnecté entre-temps
+    sync.action = null;
+    sync.promise = null;
+    if (!syncOn() || session.token !== token) { setSyncState('idle'); return 'off'; } // déconnecté entre-temps
     let result;
-    if (res.ok) {
+    if (res.ok && isObj(res.state)) {
       const needPush = applyRemote(res.state);
-      sync.cfg.lastSync = Date.now();
-      saveSyncCfg();
+      sync.lastSync = Date.now();
+      sync.lastError = '';
       result = 'ok';
       if (action === 'pull' && needPush && !sync.again) sync.again = 'push';
-    } else if (res.error === 'code') {
-      sync.blocked = true; // on arrête les tentatives
-      sync.again = null;
-      result = 'code';
+    } else if (res.error === 'session') {
+      handleSessionExpired();
+      return 'session';
     } else {
-      sync.lastError = res.message || '';
+      sync.lastError = res.message || (res.error !== 'network' ? res.error : '');
       result = res.error === 'network' ? 'offline' : 'error';
     }
     setSyncState(result);
-    if (sync.again && !sync.blocked) { const next = sync.again; sync.again = null; syncRun(next); }
+    if (sync.again && syncOn()) { const next = sync.again; sync.again = null; syncRun(next); }
     return result;
   }
 
-  async function connectSync(btn) {
-    const url = ($('#sync-url').value || '').trim();
-    const code = ($('#sync-code').value || '').trim();
-    if (!/^https:\/\/\S+\/exec$/.test(url)) { toast('Adresse invalide : elle doit commencer par https:// et se terminer par /exec.', 'error'); return; }
-    if (!code) { toast('Saisissez le code d\'accès.', 'error'); return; }
-    if (btn) btn.disabled = true;
-    const res = await syncRequest('pull', { url, code });
-    if (btn) btn.disabled = false;
-    if (!res.ok) {
-      if (res.error === 'code') toast('Code d\'accès refusé.', 'error');
-      else if (res.error === 'network') toast('Impossible de joindre le script. Vérifiez l\'adresse.', 'error');
-      else toast('Le script a répondu par une erreur : ' + res.message + '. Vérifiez l\'adresse et le déploiement.', 'error');
-      return;
-    }
-    sync.cfg = { url, code, lastSync: Date.now() };
-    sync.blocked = false;
+  function handleSessionExpired() {
+    clearTimeout(sync.timer);
     sync.again = null;
-    sync.state = 'ok';
-    saveSyncCfg();
-    applyRemote(res.state); // aucune perte : union des données locales et de celles du Google Sheet
-    log('systeme', 'Synchronisation activée sur cet appareil.');
-    save(true);
-    refresh();
-    syncRun('push');
-    toast('Appareil connecté : vos données sont synchronisées.', 'success');
+    session = null;
+    saveSession(null);
+    sync.lastSync = 0;
+    sync.state = 'idle';
+    // Les données locales et web4all.owner restent intactes.
+    closeModal();
+    const lock = $('#lock');
+    if (lock) { lock.remove(); document.body.classList.remove('locked'); }
+    showAuth('login', 'Votre session a expiré. Reconnectez-vous.');
+  }
+
+  function pwField(id, label, autocomplete) {
+    return '<div class="field"><label for="' + id + '">' + label + '</label>' +
+      '<div class="pw-wrap"><input id="' + id + '" type="password" autocomplete="' + autocomplete + '">' +
+      '<button class="pw-eye" type="button" data-pw-toggle="' + id + '" aria-label="Afficher le mot de passe">' + icon('eye') + '</button>' +
+      '</div></div>';
+  }
+
+  function closeAuth() {
+    const el = $('#auth');
+    if (el) el.remove();
+    document.body.classList.remove('auth-open');
+  }
+
+  function showAuth(mode = 'login', initialError = '', prefillUser = '') {
+    const signup = mode === 'signup';
+    let el = $('#auth');
+    if (!el) { el = document.createElement('div'); el.id = 'auth'; document.body.appendChild(el); }
+    el.innerHTML =
+      '<div class="auth-box"><div class="brand">' + LOGO + '</div>' +
+      '<h1>' + (signup ? 'Créer un compte' : 'Connexion') + '</h1>' +
+      '<form id="auth-form" novalidate>' +
+      '<div class="field"><label for="auth-user">Nom d\'utilisateur</label>' +
+      '<input id="auth-user" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" value="' + esc(prefillUser) + '"></div>' +
+      pwField('auth-pass', 'Mot de passe', signup ? 'new-password' : 'current-password') +
+      (signup ? pwField('auth-pass2', 'Confirmer le mot de passe', 'new-password') : '') +
+      '<button class="btn btn-primary btn-block" id="auth-submit" type="submit">' + (signup ? 'Créer mon compte' : 'Se connecter') + '</button>' +
+      '<p class="hint bad auth-err" id="auth-err" role="alert">' + esc(initialError) + '</p>' +
+      '</form>' +
+      '<div class="auth-switch"><button class="btn btn-link" id="auth-switch" type="button">' +
+      (signup ? 'J\'ai déjà un compte' : 'Créer un compte') + '</button></div>' +
+      '<p class="muted small auth-foot">Vos données sont enregistrées dans votre compte et accessibles sur tous vos appareils.</p>' +
+      '</div>';
+    document.body.classList.add('auth-open');
+
+    const userInput = $('#auth-user', el);
+    const errEl = $('#auth-err', el);
+    const btn = $('#auth-submit', el);
+    const sw = $('#auth-switch', el);
+    userInput.focus();
+
+    $$('[data-pw-toggle]', el).forEach((toggle) => {
+      toggle.addEventListener('click', () => {
+        const inp = $('#' + toggle.dataset.pwToggle, el);
+        if (!inp) return;
+        const show = inp.type === 'password';
+        inp.type = show ? 'text' : 'password';
+        toggle.innerHTML = icon(show ? 'eyeOff' : 'eye');
+        toggle.setAttribute('aria-label', show ? 'Masquer le mot de passe' : 'Afficher le mot de passe');
+      });
+    });
+
+    sw.addEventListener('click', () => {
+      showAuth(signup ? 'login' : 'signup', '', userInput.value.trim());
+    });
+
+    const showErr = (msg) => {
+      errEl.textContent = msg;
+      const box = $('.auth-box', el);
+      box.classList.remove('shake');
+      void box.offsetWidth;
+      box.classList.add('shake');
+    };
+
+    let busy = false;
+    $('#auth-form', el).addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      if (busy) return;
+      errEl.textContent = '';
+      if (!API_URL) { showErr(AUTH_ERRORS.no_api); return; }
+      const username = (userInput.value || '').trim().toLowerCase();
+      const password = $('#auth-pass', el).value || '';
+      if (signup) {
+        if (!USER_RE.test(username)) { showErr(AUTH_ERRORS.utilisateur_invalide); return; }
+        if (password.length < 6) { showErr(AUTH_ERRORS.mot_de_passe_court); return; }
+        if (password !== ($('#auth-pass2', el).value || '')) { showErr(AUTH_ERRORS.confirmation); return; }
+      } else {
+        if (!username || !password) { showErr(AUTH_ERRORS.identifiants); return; }
+      }
+      busy = true;
+      btn.disabled = true;
+      btn.textContent = 'Connexion…';
+      sw.disabled = true;
+      const res = await apiRequest({ action: signup ? 'signup' : 'login', username, password });
+      if (!res.ok) {
+        busy = false;
+        btn.disabled = false;
+        btn.textContent = signup ? 'Créer mon compte' : 'Se connecter';
+        sw.disabled = false;
+        showErr(AUTH_ERRORS[res.error] || 'Connexion impossible' + (res.message ? ' : ' + res.message : '.'));
+        return;
+      }
+      await completeAuth({ token: res.token, username: res.username });
+    });
+  }
+
+  async function completeAuth(sess) {
+    session = { token: sess.token, username: sess.username };
+    saveSession(session);
+    const prevOwner = loadOwner();
+    const sameOrNew = !prevOwner || prevOwner === session.username;
+    const pullRes = await apiRequest({ action: 'pull', token: session.token });
+    let needPush = false;
+    if (sameOrNew) {
+      if (pullRes.ok && isObj(pullRes.state)) {
+        needPush = applyRemote(pullRes.state, true);
+        sync.lastSync = Date.now();
+        sync.state = 'ok';
+        sync.lastError = '';
+      } else {
+        sync.state = pullRes.error === 'network' ? 'offline' : 'error';
+        sync.lastError = pullRes.message || '';
+      }
+    } else {
+      // Autre utilisateur : on remplace totalement les données locales (ne jamais mélanger deux comptes).
+      const settings = S.settings;
+      if (pullRes.ok && isObj(pullRes.state)) {
+        const r = pullRes.state;
+        S = {
+          campaigns: Array.isArray(r.campaigns) ? r.campaigns : [],
+          drafts: Array.isArray(r.drafts) ? r.drafts : [],
+          history: Array.isArray(r.history) ? r.history : [],
+          deleted: isObj(r.deleted) ? r.deleted : {},
+          settings
+        };
+        sync.lastSync = Date.now();
+        sync.state = 'ok';
+        sync.lastError = '';
+      } else {
+        S = emptyState();
+        S.settings = settings;
+        sync.lastSync = 0;
+        sync.state = pullRes.error === 'network' ? 'offline' : 'error';
+        sync.lastError = pullRes.message || '';
+      }
+      save(true);
+      ui.selected.clear();
+      ui.campaign = 'all';
+      ui.pending = null;
+    }
+    saveOwner(session.username);
+    closeAuth();
+    render();
+    if (!pinUnlocked && S.settings.pinHash && window.crypto && crypto.subtle) showLock();
+    if (sameOrNew && needPush) syncRun('push');
+    else if (!pullRes.ok) syncRun('pull');
   }
 
   async function syncNow() {
-    sync.blocked = false; // permet de réessayer après un code refusé
     const r = await syncRun('push');
     if (r === 'ok') toast('Synchronisation terminée.', 'success');
     else if (r === 'busy') toast('Synchronisation déjà en cours.', 'info');
-    else if (r === 'offline') toast('Hors ligne : impossible de joindre le script.', 'error');
-    else if (r === 'code') toast('Code d\'accès refusé.', 'error');
+    else if (r === 'offline') toast('Hors ligne : impossible de synchroniser votre compte.', 'error');
     else if (r === 'error') toast('Erreur de synchronisation' + (sync.lastError ? ' : ' + sync.lastError : '') + '.', 'error');
+    else if (r === 'off' && !API_URL) toast('Le service de connexion n\'est pas encore configuré.', 'error');
   }
 
-  async function disconnectSync() {
-    if (!await confirmBox('Déconnecter cet appareil ?', 'La synchronisation s\'arrête sur cet appareil. Les données restent sur cet appareil et dans votre Google Sheet.', 'Déconnecter')) return;
+  async function logout() {
+    if (!await confirmBox('Se déconnecter ?', 'Vos données restent enregistrées dans votre compte.', 'Se déconnecter')) return;
+    const token = session ? session.token : '';
     clearTimeout(sync.timer);
-    sync.cfg = { url: '', code: '', lastSync: 0 };
-    sync.blocked = false;
     sync.again = null;
+    if (navigator.onLine !== false && sync.busy && sync.action === 'push' && sync.promise) {
+      try { await Promise.race([sync.promise, new Promise((r) => setTimeout(r, 5000))]); } catch (e) { /* on continue */ }
+    }
+    if (token && API_URL && navigator.onLine !== false) {
+      apiRequest({ action: 'logout', token }).catch(() => {});
+    }
+    session = null;
+    saveSession(null);
+    saveOwner('');
+    sync.lastSync = 0;
+    sync.lastError = '';
     sync.state = 'idle';
-    saveSyncCfg();
-    refresh();
-    toast('Appareil déconnecté.', 'success');
+    const settings = S.settings;
+    S = emptyState();
+    S.settings = settings;
+    save(true);
+    ui.selected.clear();
+    ui.campaign = 'all';
+    ui.pending = null;
+    closeModal();
+    render();
+    showAuth('login');
   }
 
   /* ---------- Actions ---------- */
@@ -1192,7 +1372,7 @@
     },
     'hist-filter': (el) => { ui.histType = el.dataset.v; refresh(); },
     'clear-history': async () => {
-      if (!await confirmBox('Vider l\'historique ?', 'Les brouillons et campagnes sont conservés.' + (syncOn() ? ' L\'historique sera aussi vidé sur vos autres appareils synchronisés.' : ''), 'Vider', true)) return;
+      if (!await confirmBox('Vider l\'historique ?', 'Les brouillons et campagnes sont conservés. L\'historique sera aussi vidé dans votre compte et sur vos autres appareils.', 'Vider', true)) return;
       markDeleted(S.history.map((h) => h.id));
       S.history = []; save(); refresh();
     },
@@ -1221,21 +1401,18 @@
     },
     'restore': () => $('#file-json').click(),
     'wipe': async () => {
-      const text = syncOn()
-        ? 'Campagnes, brouillons et historique seront supprimés de ce navigateur, <b>mais aussi de vos autres appareils synchronisés et de votre Google Sheet</b>. Les paramètres de ce navigateur seront réinitialisés.'
-        : 'Campagnes, brouillons, historique et paramètres seront supprimés de ce navigateur.';
+      const text = 'Campagnes, brouillons et historique seront supprimés de cet appareil, <b>mais aussi de votre compte et de vos autres appareils</b>. Les paramètres de cet appareil seront réinitialisés.';
       if (!await confirmBox('Tout effacer ?', text, 'Continuer', true)) return;
       const v = await dialog({ title: 'Confirmation finale', text: 'Tapez <b>EFFACER</b> pour confirmer.', input: { label: 'Confirmation' }, okLabel: 'Tout effacer', danger: true });
       if (v == null || v.trim().toUpperCase() !== 'EFFACER') { toast('Rien n\'a été effacé.', 'info'); return; }
-      // Les suppressions sont mémorisées pour effacer aussi les données des autres appareils.
+      // Les suppressions sont mémorisées pour effacer aussi les données du compte et des autres appareils.
       markDeleted(S.campaigns.concat(S.drafts, S.history).map((x) => x.id));
       const deleted = S.deleted;
       S = emptyState(); S.deleted = deleted;
       ui.selected.clear(); ui.campaign = 'all'; save(); refresh(); toast('Toutes les données ont été effacées.', 'success');
     },
-    'sync-connect': (el) => connectSync(el),
     'sync-now': () => syncNow(),
-    'sync-disconnect': () => disconnectSync(),
+    'logout': () => logout(),
     'more-menu': moreMenu
   };
 
@@ -1303,13 +1480,13 @@
       try { const j = JSON.parse(fr.result); data = j.data || j; } catch (e) { data = null; }
       if (!data || !Array.isArray(data.drafts) || !Array.isArray(data.campaigns)) { toast('Ce fichier n\'est pas une sauvegarde Web4All.', 'error'); return; }
       const on = syncOn();
-      if (!await confirmBox('Restaurer cette sauvegarde ?', plural(data.campaigns.length, 'campagne', 'campagnes') + ' et ' + plural(data.drafts.length, 'brouillon', 'brouillons') + '. Les données actuelles seront remplacées' + (on ? ', ici et sur vos appareils synchronisés.' : '.'), 'Restaurer', true)) return;
+      if (!await confirmBox('Restaurer cette sauvegarde ?', plural(data.campaigns.length, 'campagne', 'campagnes') + ' et ' + plural(data.drafts.length, 'brouillon', 'brouillons') + '. Les données actuelles seront remplacées dans votre compte et sur vos autres appareils.', 'Restaurer', true)) return;
       const restored = {
         campaigns: data.campaigns, drafts: data.drafts, history: Array.isArray(data.history) ? data.history : [],
         deleted: isObj(data.deleted) ? { ...data.deleted } : {}
       };
       if (on) {
-        // Avec la synchronisation, la sauvegarde doit l'emporter sur le Google Sheet : les éléments
+        // La sauvegarde doit l'emporter sur les données du compte : les éléments
         // restaurés deviennent les plus récents et ceux qui n'y figurent pas sont supprimés.
         const now = Date.now();
         const keep = new Set(restored.campaigns.concat(restored.drafts).map((x) => x.id));
@@ -1325,26 +1502,37 @@
     fr.readAsText(f, 'UTF-8');
   });
 
-  window.addEventListener('hashchange', () => { closeModal(); render(); $('#app').focus({ preventScroll: true }); window.scrollTo(0, 0); });
+  window.addEventListener('hashchange', () => { if (!syncOn()) return; closeModal(); render(); $('#app').focus({ preventScroll: true }); window.scrollTo(0, 0); });
   window.addEventListener('storage', (ev) => {
-    if (ev.key === KEY) { S = load(); refresh(); }
-    if (ev.key === SYNC_KEY) {
-      // Configuration modifiée dans un autre onglet.
-      const was = syncOn();
-      sync.cfg = loadSyncCfg();
-      sync.blocked = false;
-      if (was !== syncOn()) refreshAfterSync(); else setSyncState(sync.state);
+    if (ev.key === KEY) { S = load(); if (syncOn()) refresh(); }
+    if (ev.key === SESSION_KEY) {
+      // Session modifiée dans un autre onglet.
+      session = loadSession();
+      if (!syncOn()) {
+        closeModal();
+        const lock = $('#lock');
+        if (lock) { lock.remove(); document.body.classList.remove('locked'); }
+        showAuth('login');
+      } else {
+        closeAuth();
+        S = load();
+        render();
+      }
     }
   });
 
   // Synchronisation : au retour sur l'onglet, au retour du réseau et toutes les 60 s tant que l'onglet est visible.
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncRun('pull'); });
   window.addEventListener('online', () => syncRun('pull'));
-  window.addEventListener('offline', () => { if (syncOn() && !sync.blocked) setSyncState('offline'); });
+  window.addEventListener('offline', () => { if (syncOn()) setSyncState('offline'); });
   setInterval(() => { if (document.visibilityState === 'visible') syncRun('pull'); }, SYNC_EVERY);
 
-  render();
-  if (S.settings.pinHash && window.crypto && crypto.subtle) showLock();
-  // Première récupération après l'affichage initial, sans le bloquer.
-  if (syncOn()) setTimeout(() => syncRun('pull'), 300);
+  if (syncOn()) {
+    render();
+    if (S.settings.pinHash && window.crypto && crypto.subtle) showLock();
+    // Première récupération après l'affichage initial, sans le bloquer.
+    setTimeout(() => syncRun('pull'), 300);
+  } else {
+    showAuth('login');
+  }
 })();
